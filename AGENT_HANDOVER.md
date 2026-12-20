@@ -20,8 +20,10 @@ any code change.
 
 ## Guardrails (Martin's standing rules — do not break)
 
-1. **Branch-only work.** All fork work lives on `feature/ibkr-live-data`. Never commit to the
-   fork's `main`. Do not open a PR upstream unless Martin explicitly asks (he has not).
+1. **Branch work, merged to main only on request.** Develop on `feature/ibkr-live-data` (or a
+   new feature branch); merge into the fork's `main` only when Martin asks. He asked on
+   2026-12-20, and `main` was fast-forwarded to the reviewed IBKR work (`b12564c`). Do not open
+   a PR upstream unless Martin explicitly asks (he has not).
 2. **Read-only market data. No orders, ever.** No order placement/modification/cancellation code
    paths, no account/position/execution requests. The IBKR session is opened
    `readonly=True` with `StartupFetch(0)`. `IBKR_READONLY=0` is refused in code on purpose.
@@ -37,7 +39,9 @@ any code change.
 
 ## Current state (2026-12-20)
 
-- Fork: `aqmhoang/Edge-GEX-Lab` (Martin forked manually on 2026-12-20 after the Muse
+- Fork: `aqmhoang/Edge-GEX-Lab`; `main` = upstream 1.6.1 + IBKR work (merged 2026-12-20 at
+  Martin's request).
+- Original fork note: `aqmhoang/Edge-GEX-Lab` (Martin forked manually on 2026-12-20 after the Muse
   GitHub App's `fork_repository` returned `403 Resource not accessible by integration`, and
   added the fork to the App's selected repositories). Branch `feature/ibkr-live-data` in the
   fork carries this work, based on upstream `main` at `dc60924` (Edge GEX Lab 1.6.1);
@@ -301,9 +305,10 @@ symbol search shape. SPX index quotes and SPXW option quotes arrived.
 ```bash
 git remote add upstream https://github.com/simonro/Edge-GEX-Lab.git   # once
 git fetch upstream
-git checkout feature/ibkr-live-data
-git merge upstream/main        # or rebase; resolve, rerun full tests, update this file
+git checkout main
+git merge upstream/main        # resolve, rerun full tests, update this file
 ```
 
-Keep fork changes minimal and provider-shaped so merges stay clean. Never merge fork work into
-the fork's `main`; `main` should track upstream for clean syncs.
+Since 2026-12-20 the fork's `main` carries the IBKR work on top of upstream, so upstream syncs are
+merges into `main` (no rebases of published history). Keep fork changes minimal and
+provider-shaped so those merges stay clean.
