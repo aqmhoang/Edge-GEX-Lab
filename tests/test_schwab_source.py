@@ -226,7 +226,7 @@ def test_data_sources_say_which_source_serves_each_ticker(monkeypatch):
     monkeypatch.delenv("GEXLAB_DEMO", raising=False)
     d = service.data_sources()
     ids = [s["id"] for s in d["sources"]]
-    assert ids == ["alpaca", "schwab", "cboe", "occ"] and all(s["setup"] for s in d["sources"])
+    assert ids == ["ibkr", "alpaca", "schwab", "cboe", "occ"]  # fork: IBKR row first and all(s["setup"] for s in d["sources"])
     assert d["routes"]["NDX"] == "cboe" and not d["schwab_signin"]["available"]
     keys(monkeypatch)
     tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))

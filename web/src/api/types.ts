@@ -1,11 +1,11 @@
 // Typed shapes for the Edge GEX Lab API, contract v1.
 // Times are ISO 8601 UTC strings. GEX values are dollars of delta change per 1% move.
 
-export type FeedKind = "opra" | "indicative" | "cboe_delayed" | "schwab" | "demo";
+export type FeedKind = "opra" | "indicative" | "cboe_delayed" | "schwab" | "ibkr" | "demo";
 
 // Data sources panel (GET /api/sources). state: connected | expiring (Schwab, under 2 days of sign-in left) |
 // signed_out | no_keys | not_installed | off | error | standby | cooling (Cboe) | unused | demo.
-export type SourceId = "alpaca" | "schwab" | "cboe" | "occ";
+export type SourceId = "ibkr" | "alpaca" | "schwab" | "cboe" | "occ";
 export interface DataSource {
   id: SourceId;
   name: string;
@@ -224,7 +224,7 @@ export interface Dex {
 }
 
 export interface OiSource {
-  kind: "occ" | "cboe" | "alpaca" | "schwab" | null;
+  kind: "occ" | "cboe" | "alpaca" | "schwab" | "ibkr" | null;
   label: string | null;
   /** inferred: Cboe date inferred as the prior session; matches_alpaca: Cboe numbers equal Alpaca's dated OI; reported: Alpaca. */
   basis: "inferred" | "matches_alpaca" | "reported" | null;

@@ -67,3 +67,19 @@ def exchange_cal(start=date(2026, 9, 1), end=date(2026, 11, 30), closes=None):
     cal = TradingCalendar.from_alpaca(rows)
     cal.covered = (start, end)
     return cal
+
+
+@pytest.fixture(autouse=True)
+def _no_ibkr(monkeypatch, tmp_path):
+    """Tests never see a developer's IBKR provider choice or .env: provider defaults to Alpaca
+    unless a test sets DATA_PROVIDER itself, and IBKR settings read an empty .env path."""
+    for k in ("DATA_PROVIDER", "GEXLAB_DATA_PROVIDER", "IBKR_HOST", "IBKR_PORT", "IBKR_CLIENT_ID",
+              "IBKR_MARKET_DATA_TYPE", "IBKR_MAX_LINES", "IBKR_MAX_CONTRACTS", "IBKR_STRIKE_BAND",
+              "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S", "IBKR_READONLY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(gconfig, "_DOTENV_PATH", tmp_path / "no_project.env")
+    monkeypatch.setattr(gconfig, "_dotenv_cache", {"mtime": None, "values": {}})
+    from gexlab.sources import ibkr
+    monkeypatch.setattr(ibkr, "PROJECT_ENV", tmp_path / "no_project.env")
+    monkeypatch.setattr(ibkr, "_STATE", {"last_error": None, "last_ok": None})
+    monkeypatch.setattr(ibkr, "_FAILS", {})

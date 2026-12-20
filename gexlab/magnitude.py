@@ -163,7 +163,12 @@ def _write_disk(path: Path, symbol: str, entry: dict) -> None:
 
 
 def fetch_daily_bars(symbol: str, start: date, end: date, adjustment: str = "raw") -> list[dict]:
-    """Alpaca daily SIP bars. raw for ADV (v * vw is the dollars actually traded), split for ATR."""
+    """Daily bars. Alpaca SIP by default (raw for ADV: v * vw is the dollars actually traded;
+    split for ATR). With DATA_PROVIDER=ibkr, IBKR daily bars in the same shape (vw is IBKR's
+    bar average; split maps to ADJUSTED_LAST, which also adjusts dividends)."""
+    if config.data_provider() == "ibkr":
+        from gexlab.sources import ibkr
+        return ibkr.daily_bars(symbol, start, end, adjustment)
     from gexlab.sources.alpaca import AlpacaSource
     src = AlpacaSource(priority="low", who="adv")
     r = src._get(f"{config.ALPACA_DATA_BASE}/v2/stocks/{symbol}/bars",
@@ -204,7 +209,8 @@ def _cached_daily(kind: str, symbol: str, last_completed: date, *, value_key: st
         with _LOCK:
             _FAIL[ck] = (clock(), reason)
         return {value_key: None, "as_of_session": key, "reason": reason}
-    entry = {"symbol": symbol, "as_of_session": key, "source": f"alpaca_{config.ADV_FEED}_daily",
+    entry = {"symbol": symbol, "as_of_session": key,
+             "source": "ibkr_daily" if config.data_provider() == "ibkr" else f"alpaca_{config.ADV_FEED}_daily",
              "fetched_at": iso_z(utc_now()), **res}
     if entry[value_key] is None:
         with _LOCK:

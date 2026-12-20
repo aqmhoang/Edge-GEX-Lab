@@ -66,6 +66,35 @@ def is_demo() -> bool:
     return os.getenv("GEXLAB_DEMO", "0") == "1"
 
 
+# Fork addition: DATA_PROVIDER selects the live quote source. "alpaca" (default, upstream
+# behaviour: Alpaca + optional Schwab + Cboe fallback) or "ibkr" (Interactive Brokers via a
+# local TWS/IB Gateway, read-only; see sources/ibkr.py and AGENT_HANDOVER.md). Read live from
+# the environment, then .env, so tests and restarts can switch it without code changes.
+_DOTENV_PATH = ROOT / ".env"
+_dotenv_cache: dict = {"mtime": None, "values": {}}
+
+
+def _dotenv_value(name: str) -> str:
+    try:
+        mtime = _DOTENV_PATH.stat().st_mtime
+    except OSError:
+        return ""
+    if _dotenv_cache["mtime"] != mtime:
+        try:
+            from dotenv import dotenv_values
+            _dotenv_cache.update(mtime=mtime, values=dotenv_values(_DOTENV_PATH))
+        except Exception:  # noqa: BLE001 - a malformed .env must not take the app down
+            _dotenv_cache.update(mtime=mtime, values={})
+    return str(_dotenv_cache["values"].get(name) or "").strip()
+
+
+def data_provider() -> str:
+    """ "ibkr" when DATA_PROVIDER/GEXLAB_DATA_PROVIDER says so, else "alpaca" (upstream default)."""
+    v = (os.getenv("GEXLAB_DATA_PROVIDER") or os.getenv("DATA_PROVIDER")
+         or _dotenv_value("GEXLAB_DATA_PROVIDER") or _dotenv_value("DATA_PROVIDER") or "alpaca")
+    return "ibkr" if v.strip().lower() == "ibkr" else "alpaca"
+
+
 FIXTURES_DIR = ROOT / "fixtures"             # Synthetic inputs for DEMO mode and tests.
 DEMO_DB_DEFAULT = ROOT / "data" / "gexlab_demo.db"  # DEMO writes never touch the research DB (GEXLAB_DEMO_DB overrides).
 CACHE_DIR = ROOT / "data" / "cache"          # Gitignored (data/); holds the Cboe payload cache and asset list.
@@ -82,6 +111,7 @@ FEED_LABELS = {
     "indicative": "Indicative quotes, modified; trades delayed 15m",
     "cboe_delayed": "Cboe delayed quotes (about 15 min)",
     "schwab": "Schwab real-time quotes, refreshed 60s",
+    "ibkr": "IBKR live quotes, refreshed 60s",
     "demo": "Synthetic fixture",
 }                                # SPEC: labels exactly as written.
 FEED_REDETECT_S = 3600           # Re-test OPRA entitlement hourly so an upgraded plan is picked up without a restart.

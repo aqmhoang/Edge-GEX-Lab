@@ -57,6 +57,7 @@ const STATE_TEXT: Record<string, string> = {
   off: "Off",
   error: "Failing",
   standby: "Standby",
+  configured: "Configured",
   cooling: "Blocked",
   unused: "Not used",
   demo: "Demo",
@@ -70,7 +71,7 @@ const TONE: Record<string, "ok" | "warn" | "off"> = {
   cooling: "warn",
 };
 
-const SOURCE_NAME: Record<string, string> = { alpaca: "Alpaca", schwab: "Schwab", cboe: "Cboe", occ: "OCC", demo: "Demo" };
+const SOURCE_NAME: Record<string, string> = { ibkr: "IBKR", alpaca: "Alpaca", schwab: "Schwab", cboe: "Cboe", occ: "OCC", demo: "Demo" };
 
 function hoursText(h: number | null | undefined): string | null {
   if (h == null) return null;
@@ -82,8 +83,10 @@ function needsAttention(d: Sources | null): DataSource | null {
   if (!d) return null;
   const s = d.sources.find((x) => x.id === "schwab");
   if (s && ["expiring", "signed_out", "error"].includes(s.state)) return s;
+  const ib = d.sources.find((x) => x.id === "ibkr");
+  if (ib && ib.required && ib.state === "error") return ib;
   const a = d.sources.find((x) => x.id === "alpaca");
-  if (a && a.state === "no_keys") return a;
+  if (a && a.required && a.state === "no_keys") return a;
   return null;
 }
 

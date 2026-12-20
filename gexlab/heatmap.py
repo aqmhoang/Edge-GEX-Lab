@@ -518,6 +518,19 @@ def candles(ticker: str, chain: Chain, cal: TradingCalendar | None, now: datetim
 def _fetch_candles(ticker, chain, day, o, c, end, hit, service) -> dict:
     base = {"day": day, "open": o, "close": c}
     prev = hit["out"] if hit else None
+    if config.data_provider() == "ibkr":
+        try:
+            from gexlab.sources import ibkr
+            bars = _in_session(ibkr.minute_bars(ticker, day), o, c)
+            if bars:
+                return {**base, "bars": bars, "source": "ibkr",
+                        "label": f"{ticker} price from IBKR", "reason": None}
+            return {**base, "bars": [], "source": None, "label": None, "reason": "No bars yet."}
+        except Exception as e:  # noqa: BLE001
+            if prev and prev.get("source") == "ibkr":
+                return {**prev, "reason": f"IBKR candles failed ({e}); showing the last ones."}
+            return {**base, "bars": [], "source": None, "label": None,
+                    "reason": f"Candles unavailable ({e})."}
     try:
         use_schwab, _ = service._use_schwab(ticker)
     except Exception:          # noqa: BLE001

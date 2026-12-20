@@ -16,7 +16,8 @@ see where option gamma sits without paying for a GEX service.
   and the sign assumption are on the map, not in a footnote.
 - **AI is optional and fenced.** The guidance is a deterministic template. "Explain this map" can ask
   your local `claude` CLI for a narrative; a validator rejects any number or promise not in the data.
-- **Market data you control.** Your own Alpaca keys (the free plan works). REST only, rate capped.
+- **Market data you control.** Your own Alpaca keys (the free plan works), or your own
+  Interactive Brokers session in this fork (`DATA_PROVIDER=ibkr`, read-only).
 - **Free and MIT licensed.** No paid tier.
 
 > **New in v1.6.0: heatmaps.** Four new views sit beside the Map: **Board** (strike by expiry), **Session** (strike by
@@ -24,7 +25,7 @@ see where option gamma sits without paying for a GEX service.
 > beside the GEX bars). A switch reads every view, the Map included, from open interest alone or from open interest
 > plus today's traded volume. See [Heat views](#heat-views).
 
-**[Quick start](#quick-start)** · **[Releases](https://github.com/simonro/Edge-GEX-Lab/releases)** · **[Privacy](#privacy-and-your-data)**
+**[Quick start](#quick-start)** · **[Releases](https://github.com/simonro/Edge-GEX-Lab/releases)** · **[Privacy](#privacy-and-your-data)** · **[IBKR fork](#interactive-brokers-fork-addition)** · **[Agent handover](AGENT_HANDOVER.md)**
 
 **What this is not:** Not financial advice. Not a signal service. The trade guidance is the textbook
 dealer-gamma reading of a model, untested, and says so on screen. Every screenshot below is synthetic
@@ -218,6 +219,10 @@ shortcut at the new folder.
 | `GEXLAB_STRADDLE_INDICATIVE` (environment variable, not `.env`) | `1` shows the expected move on Alpaca's free indicative feed too (off by default: those quotes are delayed). |
 | `GEXLAB_DEMO` (environment variable, not `.env`) | `1` serves the synthetic demo fixtures, the same as `launch.bat demo`. |
 | `GEXLAB_RECAP_MODEL` (environment variable, not `.env`) | Optional model name passed to your `claude` CLI for "Explain this map". |
+| `DATA_PROVIDER` | Fork addition: `alpaca` (default, upstream behaviour) or `ibkr` (Interactive Brokers live data for every ticker; see below). |
+| `IBKR_HOST`, `IBKR_PORT`, `IBKR_CLIENT_ID` | Where TWS/IB Gateway listens. Defaults `127.0.0.1`, `7497` (TWS paper; TWS live 7496, Gateway paper 4002, Gateway live 4001), client `17` (must be unique per API client). No credentials: TWS/Gateway holds the login. |
+| `IBKR_MAX_LINES`, `IBKR_MAX_CONTRACTS` | Market-data budget per refresh: concurrent snapshot lines per batch (default 90) and contracts quoted per chain (default 600, nearest strikes per expiry; truncation is labeled on the map). |
+| `IBKR_MARKET_DATA_TYPE` | IBKR market data type: `1` live (default), `2` frozen, `3` delayed, `4` delayed-frozen. Anything but live is labeled on the map. |
 
 ## How it works
 
@@ -248,9 +253,10 @@ source unlocks, whether it is connected, and how to connect it.
 
 | Source | You need | Unlocks | Delay | Cost |
 |---|---|---|---|---|
-| Alpaca (required) | A free Alpaca account and its API keys | SPY, QQQ, stocks, SPX | 15 min on the free plan, real time on OPRA | Free, OPRA plan paid |
+| Interactive Brokers (fork, optional) | TWS or IB Gateway running with the API enabled, plus IBKR market-data subscriptions | SPY, QQQ, stocks, SPX, NDX (with index-option data) | Real time (your subscriptions) | Your IBKR data subscriptions |
+| Alpaca (required unless IBKR) | A free Alpaca account and its API keys | SPY, QQQ, stocks, SPX | 15 min on the free plan, real time on OPRA | Free, OPRA plan paid |
 | Schwab (optional) | A Schwab brokerage account and a Schwab developer app | Real-time SPX and NDX | Real time | Free with the account |
-| OCC (automatic) | Nothing | Open interest for Alpaca chains | Prior session | Free |
+| OCC (automatic) | Nothing | Open interest for Alpaca and IBKR chains | Prior session | Free |
 | Cboe (automatic) | Nothing | NDX when Schwab is off (blocked since Nov 20, 2026) | About 15 min | Free |
 
 The live map uses Schwab for SPX and NDX whenever it is connected, and falls back to Alpaca (SPX) or Cboe
@@ -282,6 +288,41 @@ its walls; QQQ carries most of the Nasdaq 100's option gamma.
 
 The Schwab sign-in and API calls are built on [Schwabdev](https://github.com/tylerebowers/Schwabdev) (MIT).
 The recorder and the studies never use Schwab: their sources stay fixed whatever you connect.
+
+## Interactive Brokers (fork addition)
+
+This fork can take live quotes from your own Interactive Brokers session instead of Alpaca.
+It is **read-only market data only**: the API session is opened read-only, no account, position
+or order data is requested, and the code contains no order-placement path. It is decision
+support, not an execution tool.
+
+1. Start TWS or IB Gateway and sign in there (the lab never sees your IBKR credentials).
+2. Enable the API: in TWS, Global Configuration > API > Settings, tick **Enable ActiveX and
+   Socket Clients**; **Read-Only API** is enough and recommended. Add `127.0.0.1` to trusted IPs
+   if prompted. In IB Gateway, the same settings live under Configure > Settings > API.
+3. Note the socket port: TWS paper `7497`, TWS live `7496`, Gateway paper `4002`, Gateway live `4001`.
+4. In `.env` set `DATA_PROVIDER=ibkr` and `IBKR_PORT` to that port, then restart the lab.
+5. Smoke-test before trusting the map:
+   `DATA_PROVIDER=ibkr IBKR_PORT=7497 .venv/bin/python tools/ibkr_smoke.py SPY`
+   (Windows: set the variables, then `.venv\Scripts\python tools\ibkr_smoke.py SPY`).
+   It prints the calendar source, spot, contract count, IV count, OI label and `OK`.
+
+You need IBKR market-data subscriptions for what you open: US equity/ETF options (OPRA) for
+SPY/QQQ/stocks, and index-option data for SPX/NDX. Without them IBKR returns delayed or empty
+quotes, which the map labels. Open interest still comes from OCC (prior session, joined by OCC
+symbol); IBKR's own open interest is the labeled fallback, because live quotes do not make open
+interest intraday-live. IV is solved from the bid/ask mid like the OPRA path; IBKR model IV is
+only a fallback and is labeled.
+
+IBKR limits shape the fetch: snapshots rotate in batches of `IBKR_MAX_LINES` (default 90)
+concurrent lines, and at most `IBKR_MAX_CONTRACTS` (default 600) contracts are quoted per
+refresh, nearest strikes per expiry first. When a chain is truncated the map says so and the
+chain is marked incomplete. Raise the budget only as far as your account's market-data lines
+allow. One chain fetches at a time, so opening several tickers queues refreshes rather than
+multiplying line usage.
+
+Agents taking over this fork: start with [AGENT_HANDOVER.md](AGENT_HANDOVER.md).
+
 
 ## thinkorswim levels (TOS button)
 

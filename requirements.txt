@@ -8,3 +8,4 @@ python-dotenv>=1.2.4
 pytest>=9.1.1
 certifi>=2026.10.19  # patched CA trust bundle
 schwabdev>=4.0.0  # optional Schwab source (sign-in and option chains); unused until Schwab keys are set
+ib_async>=2.0.0  # optional IBKR source (DATA_PROVIDER=ibkr); unused until that provider is selected

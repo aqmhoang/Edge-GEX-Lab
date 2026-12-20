@@ -19,7 +19,7 @@ from gexlab.engine import voldrift as VD
 from gexlab.engine.calendar import (NY, UTC, TradingCalendar, expiry_kind, iso_z, ny_today,
                                     settlement_dt, utc_now, valuation_label)
 from gexlab.models import Chain, Contract, Spot
-from gexlab.sources import cboe, occ, schwab
+from gexlab.sources import cboe, ibkr, occ, schwab
 from gexlab.sources.alpaca import FEED_STATE, AlpacaSource, load_credentials
 from gexlab.sources.base import SourceError, limiter
 
@@ -66,8 +66,11 @@ def get_calendar(now: datetime | None = None) -> TradingCalendar:
         return _CAL["cal"]
     d = ny_today(now)
     try:
-        cal = AlpacaSource(priority="high", who="calendar").calendar(d)
-        cal.source = "alpaca"
+        if config.data_provider() == "ibkr":
+            cal = ibkr.calendar(d)
+        else:
+            cal = AlpacaSource(priority="high", who="calendar").calendar(d)
+            cal.source = "alpaca"
         cal.fetched_at = cal.fetched_at or iso_z(utc_now())
         try:
             save_calendar_cache(cal)
@@ -136,6 +139,12 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
         cal = cal or get_calendar(now)
         recorder = priority == "high"      # the recorder keeps its budget but ignores the dashboard cooldown
         ch, fell_back = None, None
+        if config.data_provider() == "ibkr":
+            # Fork addition: IBKR explicitly chosen as quote source for every ticker. No silent
+            # fallback to another vendor: a Gateway/subscription failure surfaces as an error.
+            ch = ibkr.fetch_chain(ticker, now, cal)
+            ch.contracts = G.finalize(ch.contracts, ch.spot.price, ch.valuation, cal)
+            return ch
         # Optional Schwab source: the live map only. The recorder and the studies keep their own sources.
         use, fell_back = _use_schwab(ticker) if not recorder and not strict else (False, None)
         if use:
@@ -685,14 +694,14 @@ def vol_drift(ticker: str, chain: Chain, cal: TradingCalendar, now: datetime, ma
 
     # A Schwab chain is compared only with Schwab readings: the recorder never uses Schwab, and an IV from one
     # vendor's quotes against another's would read as drift that is only a source change.
-    schwab_feed = chain.feed == "schwab"
-    key = (ticker, day.isoformat(), expiry.isoformat(), st) + (("schwab",) if schwab_feed else ())
+    vendor_feed = chain.feed if chain.feed in ("schwab", "ibkr") else None
+    key = (ticker, day.isoformat(), expiry.isoformat(), st) + ((vendor_feed,) if vendor_feed else ())
     ref = None
     if config.is_demo():
         ref = demo_vol_reference(ticker, expiry, st)
     else:
         try:
-            ref = None if schwab_feed else recorder_vol_reference(ticker, day, expiry, st, db_path)
+            ref = None if vendor_feed else recorder_vol_reference(ticker, day, expiry, st, db_path)
         except Exception as ex:  # noqa: BLE001
             log.warning("stored vol reference unavailable for %s: %s", ticker, ex)
         sess = cal.sessions.get(day)
@@ -856,7 +865,10 @@ def search(q: str) -> list[dict]:
         rows = [{"symbol": "SPX", "name": "S&P 500 Index", "source": "cboe"},
                 {"symbol": "NDX", "name": "Nasdaq-100 Index", "source": "cboe"}]
         try:
-            rows += [dict(a, source="alpaca") for a in AlpacaSource(who="search").assets()]
+            if config.data_provider() == "ibkr":
+                rows += ibkr.search_symbols(q)
+            else:
+                rows += [dict(a, source="alpaca") for a in AlpacaSource(who="search").assets()]
         except SourceError:
             pass
     qu, ql = q.upper(), q.lower()
@@ -888,7 +900,8 @@ def health() -> dict:
     return {"status": "ok", "demo": demo, "feeds": feeds, "market_open": market_open,
             "last_frozen_capture": None if demo else last_frozen(),
             "latest_captures": _demo_latest_captures() if demo else latest_captures(), "rate": rate,
-            "keys_configured": demo or load_credentials() is not None, "calendar": calendar,
+            "keys_configured": demo or config.data_provider() == "ibkr" or load_credentials() is not None,
+            "calendar": calendar,
             "sources": data_sources()}
 
 
@@ -902,6 +915,10 @@ SOURCE_SETUP = {
               "SCHWAB_APP_SECRET in .env, restart, then Sign in to Schwab here. The sign-in lasts 7 days.",
     "cboe": "No setup. Cboe's free delayed quotes, used for an index only when no other source has it.",
     "occ": "No setup. The clearing house's own open interest file, downloaded once a day.",
+    "ibkr": "Optional fork addition: run TWS or IB Gateway, enable the API (read-only is enough), "
+            "set DATA_PROVIDER=ibkr and IBKR_PORT in .env (TWS paper 7497, TWS live 7496, "
+            "Gateway paper 4002, Gateway live 4001), then restart. Needs IBKR market-data "
+            "subscriptions for the symbols you open (US options/OPRA; index options for SPX/NDX).",
 }
 
 
@@ -970,6 +987,8 @@ def _active_source(ticker: str, schwab_on: bool) -> str | None:
     """Which source the live map uses for a pinned ticker right now (None: nothing can serve it)."""
     if config.is_demo():
         return "demo"
+    if config.data_provider() == "ibkr":
+        return "ibkr"
     if (schwab_on and ticker in config.SCHWAB_TICKERS and source_pref(ticker) != "alpaca"
             and not schwab.cooling_down(ticker)):
         return "schwab"
@@ -985,13 +1004,20 @@ def data_sources() -> dict:
     schwab_on = sch["state"] in ("connected", "expiring", "error")    # signed in; "error" = one ticker cooling down
     alpaca_keys = load_credentials() is not None
     opts = FEED_STATE["options"]
+    ib = ibkr.status()
+    ibkr_on = config.data_provider() == "ibkr" and not demo
     rows = [
-        {"id": "alpaca", "name": "Alpaca", "required": True, "state": "connected" if alpaca_keys else "no_keys",
+        {"id": "ibkr", "name": "Interactive Brokers", "required": ibkr_on, "state": ib["state"],
+         "tickers": ib["tickers"], "delay": ib["delay"], "detail": ib["detail"],
+         "last_error": ib["last_error"]},
+        {"id": "alpaca", "name": "Alpaca", "required": not ibkr_on,
+         "state": "standby" if ibkr_on else "connected" if alpaca_keys else "no_keys",
          "tickers": ["SPY", "QQQ", "stocks"] + sorted(config.ALPACA_INDEX),
          "delay": "real time (OPRA plan)" if opts == "opra" else "about 15 min (free plan)" if opts == "indicative"
          else "checked on first use",
-         "detail": "Option chains for ETFs and stocks, and SPX unless Schwab is connected." if alpaca_keys
-         else "Not set up. SPY, QQQ, stocks and SPX need it."},
+         "detail": ("Standby: DATA_PROVIDER=ibkr, so IBKR serves the map." if ibkr_on else
+                    "Option chains for ETFs and stocks, and SPX unless Schwab is connected." if alpaca_keys
+                    else "Not set up. SPY, QQQ, stocks and SPX need it.")},
         {"id": "schwab", "name": "Schwab", "required": False, "state": sch["state"], "tickers": sch["tickers"],
          "delay": "real time", "hours_left": sch["hours_left"], "detail": sch["detail"],
          "last_error": sch["last_error"]},
@@ -1005,15 +1031,18 @@ def data_sources() -> dict:
                    "Cboe has refused automated reads since Nov 20, 2026, so an index that only Cboe serves may not "
                    "load." if config.CBOE_TICKERS else "Not used: every index has another source."},
         {"id": "occ", "name": "OCC", "required": False, "state": "connected", "tickers": ["open interest"],
-         "delay": "prior session", "detail": "Open interest for Alpaca chains (Schwab chains carry their own, "
-                                             "which matched OCC on every contract when tested)."},
+         "delay": "prior session",
+         "detail": ("Open interest for IBKR chains (prior session; IBKR open interest is the fallback)."
+                    if ibkr_on else
+                    "Open interest for Alpaca chains (Schwab chains carry their own, "
+                    "which matched OCC on every contract when tested).")},
     ]
     for r in rows:
         r["setup"] = SOURCE_SETUP[r["id"]]
         if demo:
             r["state"], r["detail"] = "demo", "Demo mode: synthetic fixtures, no source is called."
     routes = {t: _active_source(t, schwab_on and not demo) for t in config.PINNED_TICKERS}
-    choices = {} if demo else {t: {"value": source_pref(t), "options": ["auto", *source_choices(t)]}
+    choices = {} if demo or ibkr_on else {t: {"value": source_pref(t), "options": ["auto", *source_choices(t)]}
                                for t in config.PINNED_TICKERS if source_choices(t)}
     return {"sources": rows, "routes": routes, "choices": choices,
             "schwab_signin": {"available": sch["state"] not in ("off", "not_installed", "no_keys"),
@@ -1084,6 +1113,19 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
     now = utc_now()
     cal = get_calendar(now)
     trade_at = latest = src = None
+    if config.data_provider() == "ibkr":
+        c = futures.front_contract(index, ny_today(now))
+        try:
+            S = cached_chain(index)[0].spot.price
+        except SourceError:
+            S = None
+        band = (S or 0) * config.FUTURES_STRIKE_BAND
+        spot, snaps = ibkr.quarterly_quotes(index, c.expiry, (S - band) if S else 0.0,
+                                            (S + band) if S else float("inf"), now, cal)
+        return futures.build(ticker, now=now, cal=cal, market_open=cal.market_open(now),
+                             payload=futures.alpaca_payload(index, spot, snaps, vendor="ibkr"),
+                             trade_at=ibkr.trade_at, latest_trade=ibkr.latest_trade,
+                             override_price=override_price, override_basis=override_basis)
     if load_credentials() is not None:
         src = AlpacaSource(who="futures")
         trade_at, latest = src.trade_at, src.latest_trade
