@@ -16,16 +16,23 @@ Hard rules, enforced in code:
     knows host/port/clientId from the environment or .env.
 
 Method, mirroring the existing sources:
-  * Spot, option bid/ask and today's option volume come from IBKR snapshots
-    (generic ticks 100/101/106 add option volume, open interest and IBKR's
-    implied volatility). Snapshots are requested in rotating batches bounded
-    by IBKR_MAX_LINES so a chain never holds more market-data lines than the
-    configured budget, and every subscription is cancelled after its batch.
+  * Option contracts are listed per expiry and trading class with one
+    contract-details request each (so every quoted contract really exists and
+    carries its conId), cached for LISTING_TTL_S.
+  * Spot, option bid/ask and today's option volume come from short streaming
+    subscriptions (IBKR refuses generic ticks on snapshot requests: error 321).
+    Each batch is bounded by IBKR_MAX_LINES, read as soon as every line has a
+    quote (at most IBKR_SNAPSHOT_WAIT_S) and cancelled, so a chain never holds
+    more market-data lines than the configured budget.
+  * Market data type 2 (frozen) by default: live while the market is open, the
+    closing quotes when it is closed. Frozen quotes are stamped with the last
+    close, the time they describe.
   * IV is solved from the bid/ask mid exactly like the OPRA path; IBKR's model
     IV is only a fallback when the mid is unusable, and is labeled ibkr_model.
-  * Open interest stays OCC prior-session (sources/occ.py), joined by OCC
-    symbol; IBKR's own open interest is the labeled fallback when OCC is
-    unavailable. Live quotes do not make open interest intraday-live.
+  * Open interest is OCC prior-session (sources/occ.py), joined by OCC symbol.
+    IBKR does not send open interest for individual option contracts (verified
+    live 2026-12-20), so there is no vendor fallback: without OCC the chain
+    carries no open interest and the map says so.
   * The 0-7 day window and +-20% strike band match the other sources. When
     the candidate chain exceeds IBKR_MAX_CONTRACTS, contracts are selected
     round-robin by expiry, nearest strikes first, and the chain is marked
@@ -43,7 +50,7 @@ import threading
 import time as _time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 
 from dotenv import dotenv_values
 
@@ -62,10 +69,16 @@ INDEX_EXCHANGE = {"SPX": "CBOE", "NDX": "NASDAQ"}
 # Roots the map understands for the indexes (AM monthlies, PM weeklies), matching config.CBOE_ROOTS.
 INDEX_ROOTS = {t: tuple(roots) for t, roots in config.CBOE_ROOTS.items()}
 
+BATCH_HARD_CAP_S = 30.0          # most one quote batch waits, however slow the link
+LISTING_TTL_S = 1800              # listed option contracts per (class, expiry) are re-read every 30 min
+
 _STATE: dict = {"last_error": None, "last_ok": None}
 _FAILS: dict[str, dict] = {}
-_LOCK = threading.Lock()          # one IBKR fetch at a time: market-data lines are a shared budget
-_CHAIN_CACHE: dict = {}           # ticker -> (fetched_at, expirations, strikes by trading class)
+# Market-data lines are one shared budget: only the calls that open lines (chains, latest price,
+# Futures quotes) take this lock. Historical bars, contract details and symbol search do not hold
+# lines, so they never queue behind a chain refresh.
+_LINES_LOCK = threading.Lock()
+_LISTINGS: dict = {}              # (trading class, exchange, expiry) -> (fetched_at, [listed contract dicts])
 
 
 # ---------------------------------------------------------------- settings
@@ -75,12 +88,12 @@ class IbkrSettings:
     host: str = "127.0.0.1"
     port: int = 7497              # TWS paper. TWS live 7496, Gateway paper 4002, Gateway live 4001.
     client_id: int = 17           # must be unique among API clients on the same TWS/Gateway
-    market_data_type: int = 1     # 1 live, 2 frozen, 3 delayed, 4 delayed-frozen (IBKR reqMarketDataType)
-    max_lines: int = 90           # concurrent snapshot subscriptions per batch (account line budget)
+    market_data_type: int = 2     # 1 live, 2 frozen (live when open, closing quotes when closed), 3/4 delayed
+    max_lines: int = 90           # concurrent market-data lines per batch (account line budget)
     max_contracts: int = 600      # contracts quoted per chain refresh; nearest strikes/expiries first
     strike_band: float = config.FETCH_STRIKE_BAND
     window_days: int = config.WINDOW_DAYS
-    snapshot_wait_s: float = 2.0  # time for a snapshot batch to fill before it is read and cancelled
+    snapshot_wait_s: float = 4.0  # a batch ends once no new line has quoted for this long (or all have)
     connect_timeout_s: float = 10.0
     request_timeout_s: float = 60.0
     readonly: bool = True         # always True; see load_settings
@@ -138,12 +151,12 @@ def load_settings(env: dict | None = None) -> IbkrSettings:
         host=e.get("IBKR_HOST") or "127.0.0.1",
         port=_int("IBKR_PORT", 7497, 1, 65535),
         client_id=_int("IBKR_CLIENT_ID", 17, 0, 999999),
-        market_data_type=_int("IBKR_MARKET_DATA_TYPE", 1, 1, 4),
+        market_data_type=_int("IBKR_MARKET_DATA_TYPE", 2, 1, 4),
         max_lines=_int("IBKR_MAX_LINES", 90, 1, 1000),
         max_contracts=_int("IBKR_MAX_CONTRACTS", 600, 10, 10000),
         strike_band=_float("IBKR_STRIKE_BAND", config.FETCH_STRIKE_BAND, 0.01, 1.0),
         window_days=_int("IBKR_WINDOW_DAYS", config.WINDOW_DAYS, 0, 60),
-        snapshot_wait_s=_float("IBKR_SNAPSHOT_WAIT_S", 2.0, 0.1, 30.0),
+        snapshot_wait_s=_float("IBKR_SNAPSHOT_WAIT_S", 4.0, 0.1, 30.0),
         connect_timeout_s=_float("IBKR_CONNECT_TIMEOUT_S", 10.0, 1.0, 120.0),
         request_timeout_s=_float("IBKR_REQUEST_TIMEOUT_S", 60.0, 5.0, 600.0),
         readonly=True,
@@ -188,10 +201,14 @@ def _fail(scope: str, msg: str) -> None:
     _STATE["last_error"] = f"{scope.upper()}: {msg}"
 
 
-def _ok(scope: str, as_of: datetime) -> None:
+def _ok(scope: str, as_of: datetime | None = None) -> None:
+    """A success clears that scope's failure; the panel shows the newest failure still standing."""
     _FAILS.pop(scope.upper(), None)
-    _STATE["last_ok"] = as_of.isoformat()
-    if not _FAILS:
+    _STATE["last_ok"] = (as_of or datetime.now(UTC)).isoformat()
+    if _FAILS:
+        k, st = max(_FAILS.items(), key=lambda kv: kv[1]["failed_at"])
+        _STATE["last_error"] = f"{k}: {st['last_error']}"
+    else:
         _STATE["last_error"] = None
 
 
@@ -217,6 +234,7 @@ class OptionSpec:
     trading_class: str
     exchange: str
     multiplier: int = 100
+    con_id: int = 0               # IBKR contract id from the listing; 0 only in hand-built specs
 
     @property
     def symbol(self) -> str:
@@ -298,9 +316,10 @@ def batches(items: list, size: int):
 def parse_liquid_hours(text: str | None, tz_name: str | None = None) -> dict[date, Session]:
     """Sessions from IBKR contractDetails liquidHours/tradingHours.
 
-    Format: '20261221:0930-1600;20261222:0930-1600;20261225:CLOSED' with a separate
-    timeZoneId such as 'America/New_York'. Only the regular (liquid) session is kept;
-    split sessions keep the widest span. Times are stored as New York wall times, the
+    Current TWS/Gateway format (API server version 970+, seen live on 2026-12-20):
+    '20261221:0930-20261221:1600;20261225:CLOSED'; the older '20261221:0930-1600' is also
+    read. timeZoneId (e.g. 'US/Eastern') is separate. Only the regular (liquid) session is
+    kept; split sessions keep the widest span. Times are stored as New York wall times, the
     calendar's convention, converting when IBKR reports another zone."""
     from zoneinfo import ZoneInfo
     sessions: dict[date, Session] = {}
@@ -328,9 +347,16 @@ def parse_liquid_hours(text: str | None, tz_name: str | None = None) -> dict[dat
             if "-" not in span:
                 continue
             a, _, b = span.partition("-")
+            a, b = a.strip(), b.strip()
+            if ":" in b:                   # new format: the end carries its own date
+                end_day_s, _, b = b.partition(":")
+                if end_day_s != day_s:
+                    continue               # overnight span: not a regular session
             try:
+                if len(a) != 4 or len(b) != 4:
+                    raise ValueError(span)
                 o = time(int(a[:2]), int(a[2:4]))
-                c = time(23, 59) if b.strip() == "2400" else time(int(b[:2]), int(b[2:4]))
+                c = time(23, 59) if b == "2400" else time(int(b[:2]), int(b[2:4]))
             except (ValueError, IndexError):
                 continue
             if src_tz is not NY:
@@ -343,24 +369,90 @@ def parse_liquid_hours(text: str | None, tz_name: str | None = None) -> dict[dat
     return sessions
 
 
-def calendar_from_liquid_hours(text: str | None, tz_name: str | None, around: date) -> TradingCalendar:
-    """Exchange calendar: IBKR liquid hours where known, weekdays elsewhere (labeled in provenance).
+def _closed_days(text: str | None) -> set[date]:
+    out = set()
+    for part in str(text or "").split(";"):
+        day_s, _, spans = part.strip().partition(":")
+        if spans.strip().upper() == "CLOSED" and len(day_s) == 8 and day_s.isdigit():
+            out.add(date(int(day_s[:4]), int(day_s[4:6]), int(day_s[6:8])))
+    return out
 
-    IBKR only publishes a short forward window, so past sessions (the OI date, last close) come
-    from the weekday fallback merged underneath; IBKR's own sessions win where they overlap."""
-    base = TradingCalendar.weekdays(around - timedelta(days=120), around + timedelta(days=30))
+
+def _easter(y: int) -> date:
+    """Gregorian Easter Sunday (anonymous algorithm)."""
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    return date(y, month, (h + l - 7 * m + 114) % 31 + 1)
+
+
+def _nth_weekday(y: int, month: int, weekday: int, n: int) -> date:
+    d = date(y, month, 1)
+    d += timedelta(days=(weekday - d.weekday()) % 7)
+    if n > 0:
+        return d + timedelta(weeks=n - 1)
+    nxt = date(y + (month == 12), month % 12 + 1, 1)          # n < 0: last such weekday
+    last = nxt - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed(d: date) -> date | None:
+    """NYSE observance: Saturday -> Friday, Sunday -> Monday. A Saturday New Year is not observed."""
+    if d.weekday() == 5:
+        return None if (d.month, d.day) == (1, 1) else d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def nyse_rules(y: int) -> tuple[set[date], dict[date, time]]:
+    """NYSE full holidays and 1:00 pm early closes for year y, from the exchange's standing rules.
+
+    Unscheduled closures (national days of mourning, emergencies) cannot be derived; IBKR's own
+    liquid hours override these rules inside the window IBKR publishes."""
+    fixed = [date(y, 1, 1), date(y, 6, 19), date(y, 7, 4), date(y, 12, 25)]
+    holidays = {o for o in (_observed(d) for d in fixed) if o is not None}
+    holidays |= {_nth_weekday(y, 1, 0, 3), _nth_weekday(y, 2, 0, 3), _easter(y) - timedelta(days=2),
+                 _nth_weekday(y, 5, 0, -1), _nth_weekday(y, 9, 0, 1), _nth_weekday(y, 11, 3, 4)}
+    early = {_nth_weekday(y, 11, 3, 4) + timedelta(days=1): time(13, 0)}   # day after Thanksgiving
+    for d in (date(y, 7, 3), date(y, 12, 24)):                            # Independence Day eve, Christmas Eve
+        if d.weekday() < 5 and d not in holidays:
+            early[d] = time(13, 0)
+    return holidays, early
+
+
+def nyse_sessions(start: date, end: date) -> dict[date, Session]:
+    rules = {y: nyse_rules(y) for y in range(start.year, end.year + 1)}
+    out, d = {}, start
+    while d <= end:
+        holidays, early = rules[d.year]
+        if d.weekday() < 5 and d not in holidays:
+            out[d] = Session(d, time(9, 30), early.get(d, time(16, 0)))
+        d += timedelta(days=1)
+    return out
+
+
+def calendar_from_liquid_hours(text: str | None, tz_name: str | None, around: date) -> TradingCalendar:
+    """Exchange calendar: IBKR liquid hours where IBKR publishes them, NYSE rules elsewhere.
+
+    IBKR publishes only about a week ahead, so the rest of the range (past sessions for the OI
+    date and last close; the expiry window beyond IBKR's week) comes from the NYSE holiday and
+    early-close rules, never from plain weekdays. Without any IBKR session the result is the
+    labeled weekday fallback, which the app treats as degraded (no exchange calendar)."""
+    start, end = around - timedelta(days=120), around + timedelta(days=30)
     known = parse_liquid_hours(text, tz_name)
     if not known:
-        return base
-    sessions = {**base.sessions, **known}
-    # A CLOSED day inside the IBKR window is a holiday the weekday fallback would invent: drop it.
-    if text:
-        for part in str(text).split(";"):
-            day_s, _, spans = part.strip().partition(":")
-            if spans.strip().upper() == "CLOSED" and len(day_s) == 8 and day_s.isdigit():
-                sessions.pop(date(int(day_s[:4]), int(day_s[4:6]), int(day_s[6:8])), None)
-    cal = TradingCalendar(sessions, "ibkr", (around - timedelta(days=120), around + timedelta(days=30)))
-    return cal
+        return TradingCalendar.weekdays(start, end)
+    sessions = {**nyse_sessions(start, end), **known}
+    for d in _closed_days(text):
+        sessions.pop(d, None)         # IBKR says closed: wins over the rules (unscheduled closures)
+    return TradingCalendar(sessions, "ibkr", (start, end))
 
 
 # ---------------------------------------------------------------- client (ib_async, dedicated loop thread)
@@ -379,7 +471,15 @@ class _Loop:
 
     def run(self, coro, timeout: float):
         fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except BaseException:
+            fut.cancel()              # a timed-out request must not keep running (and holding lines)
+            raise
+
+    def call(self, fn) -> None:
+        """Run a plain function on the loop thread (ib_async objects are not thread-safe)."""
+        self.loop.call_soon_threadsafe(fn)
 
 
 _LOOP: _Loop | None = None
@@ -417,13 +517,16 @@ async def _connect(settings: IbkrSettings):
 
 
 def _drop_connection() -> None:
+    """Forget the session; the disconnect itself runs on the loop thread that owns it."""
     global _IB, _IB_SETTINGS
-    if _IB is not None:
-        try:
-            _IB.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
-    _IB, _IB_SETTINGS = None, None
+    ib, _IB, _IB_SETTINGS = _IB, None, None
+    if ib is not None and _LOOP is not None:
+        def _close():
+            try:
+                ib.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        _LOOP.call(_close)
 
 
 def _underlying_contract(ticker: str):
@@ -436,8 +539,10 @@ def _underlying_contract(ticker: str):
 
 def _option_contract(spec: OptionSpec):
     from ib_async import Option
+    # The conId comes from the listing; ib_async cannot track a streaming line without it.
     return Option(_underlying_symbol(spec), spec.expiry.strftime("%Y%m%d"), spec.strike, spec.right,
-                  spec.exchange, str(spec.multiplier), "USD", tradingClass=spec.trading_class)
+                  spec.exchange, str(spec.multiplier), "USD", tradingClass=spec.trading_class,
+                  conId=spec.con_id)
 
 
 def _underlying_symbol(spec: OptionSpec) -> str:
@@ -473,29 +578,55 @@ def _ticker_snapshot(t, received: datetime) -> dict:
             "market_data_type": int(mdt) if mdt is not None else None}
 
 
-async def _snapshots(ib, contracts: list, settings: IbkrSettings) -> list[dict]:
-    """One rotating batch: subscribe, let it fill, read, cancel every line."""
-    tickers = [ib.reqMktData(c, GENERIC_TICKS, snapshot=True) for c in contracts]
+def _seen(v) -> bool:
+    """IBKR sent this field (a value or its -1 'none' marker); ib_async starts every field at nan."""
     try:
-        await asyncio.sleep(settings.snapshot_wait_s)
+        return v is not None and not math.isnan(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _filled(t, option: bool) -> bool:
+    if option:
+        return _seen(getattr(t, "bid", None)) and _seen(getattr(t, "ask", None))
+    return _seen(getattr(t, "last", None)) or _seen(getattr(t, "close", None))
+
+
+async def _snapshots(ib, contracts: list, settings: IbkrSettings, generic: str = GENERIC_TICKS,
+                     option: bool = True) -> list[dict]:
+    """One rotating batch of short streaming subscriptions: subscribe, read once every line has
+    its first quote (or after snapshot_wait_s), then cancel every line.
+
+    Streaming rather than snapshot=True because IBKR refuses generic ticks (option volume,
+    model IV) on snapshot requests with error 321."""
+    tickers = [ib.reqMktData(c, generic, snapshot=False) for c in contracts]
+    try:
+        # Idle timeout, not a fixed wait: on a slow link the first quotes can take several seconds
+        # (seen live: 30 lines filled at 2.6-6.7 s), and cancelling then would lose them all.
+        loop = asyncio.get_running_loop()
+        start = last_progress = loop.time()
+        hard_stop = start + max(BATCH_HARD_CAP_S, settings.snapshot_wait_s)
+        seen = 0
+        while True:
+            n = sum(1 for t in tickers if _filled(t, option))
+            now = loop.time()
+            if n == len(tickers):
+                await asyncio.sleep(0.25)    # model IV/volume ticks trail the first quote slightly
+                break
+            if n > seen:
+                seen, last_progress = n, now
+            if now >= hard_stop or (now - last_progress >= settings.snapshot_wait_s
+                                    and (seen or now - start >= 3 * settings.snapshot_wait_s)):
+                break
+            await asyncio.sleep(0.1)
         received = datetime.now(UTC)
-        return [_ticker_snapshot(t, received) for t in tickers]
+        return [{**_ticker_snapshot(t, received), "filled": _filled(t, option)} for t in tickers]
     finally:
         for c in contracts:
             try:
                 ib.cancelMktData(c)
-            except Exception:  # noqa: BLE001 - cancelling is best-effort; the snapshot already ended
+            except Exception:  # noqa: BLE001 - cancelling is best-effort
                 pass
-
-
-async def _fetch_chain_async(ticker: str, as_of: datetime, cal: TradingCalendar | None,
-                             settings: IbkrSettings, client=None) -> Chain:
-    """The async core. `client` is a test double with the same small surface as the real session:
-    connect/underlying/sec_def_params/snapshots/historical. Production passes None."""
-    if client is not None:
-        return await _fetch_with_client(ticker, as_of, cal, settings, client)
-    ib = await _connect(settings)
-    return await _fetch_with_client(ticker, as_of, cal, settings, _RealClient(ib, settings))
 
 
 class _RealClient:
@@ -520,16 +651,39 @@ class _RealClient:
         return [{"exchange": r.exchange, "trading_class": r.tradingClass, "multiplier": r.multiplier,
                  "expirations": sorted(r.expirations), "strikes": sorted(r.strikes)} for r in rows]
 
+    async def listed_options(self, ticker: str, trading_class: str, exchange: str, expiry: date) -> list[dict]:
+        """Every listed contract of one class and expiry (strike, right, conId): one request."""
+        from ib_async import Option
+        tmpl = Option(ticker, expiry.strftime("%Y%m%d"), exchange=exchange, currency="USD",
+                      tradingClass=trading_class)
+        rows = await asyncio.wait_for(self.ib.reqContractDetailsAsync(tmpl), self.settings.request_timeout_s)
+        self.requests += 1
+        out = []
+        for d in rows or []:
+            c = d.contract
+            out.append({"strike": float(c.strike), "right": c.right, "con_id": int(c.conId),
+                        "multiplier": c.multiplier, "expiry": c.lastTradeDateOrContractMonth[:8]})
+        return out
+
     async def snapshots(self, specs: list[OptionSpec]) -> list[dict]:
         out: list[dict] = []
         for batch in batches(specs, self.settings.max_lines):
             contracts = [_option_contract(s) for s in batch]
             out.extend(await _snapshots(self.ib, contracts, self.settings))
             self.requests += len(batch)
+        # One retry for lines that never quoted (a whole batch can miss while a data farm wakes up
+        # on a slow link; seen live 2026-12-20).
+        missed = [i for i, q in enumerate(out) if not q.get("filled")]
+        for batch in batches(missed, self.settings.max_lines):
+            again = await _snapshots(self.ib, [_option_contract(specs[i]) for i in batch], self.settings)
+            self.requests += len(batch)
+            for i, q in zip(batch, again):
+                if q.get("filled"):
+                    out[i] = q
         return out
 
     async def underlying_snapshot(self, underlying) -> dict:
-        rows = await _snapshots(self.ib, [underlying], self.settings)
+        rows = await _snapshots(self.ib, [underlying], self.settings, generic="", option=False)
         self.requests += 1
         return rows[0]
 
@@ -537,7 +691,7 @@ class _RealClient:
                          end: datetime | None = None) -> list[dict]:
         underlying = await self.underlying(ticker)
         bars = await self.ib.reqHistoricalDataAsync(
-            underlying, end, duration, bar_size, what, True, formatDate=1,
+            underlying, end or "", duration, bar_size, what, True, formatDate=2,
             timeout=self.settings.request_timeout_s)
         self.requests += 1
         return [_bar_row(b) for b in bars]
@@ -558,9 +712,11 @@ class _RealClient:
         self.requests += 1
         out = []
         for r in rows or []:
-            c = getattr(r, "contract", None)
-            if c is not None and getattr(c, "secType", "") in ("STK", "IND"):
-                out.append({"symbol": c.symbol, "name": getattr(r, "description", "") or "",
+            c = getattr(r, "contract", None)      # ContractDescription: the name lives on the contract
+            if (c is not None and getattr(c, "secType", "") in ("STK", "IND")
+                    and getattr(c, "currency", "USD") in ("USD", "")
+                    and "OPT" in (getattr(r, "derivativeSecTypes", None) or ["OPT"])):
+                out.append({"symbol": c.symbol, "name": getattr(c, "description", "") or "",
                             "source": "ibkr"})
         return out
 
@@ -577,15 +733,16 @@ def _bar_row(b) -> dict:
             "v": _num(getattr(b, "volume", None)), "vw": _pos(getattr(b, "average", None))}
 
 
-def _candidate_specs(ticker: str, params: list[dict], spot: float, today: date,
-                     settings: IbkrSettings) -> list[OptionSpec]:
-    """Every listed contract in the window/band, from reqSecDefOptParams output."""
+def _option_classes(ticker: str, params: list[dict], today: date,
+                    settings: IbkrSettings) -> list[tuple[str, str, list[date]]]:
+    """(trading class, exchange, expiries in the window) for the standard roots, from
+    reqSecDefOptParams. Its strike lists are a union over every expiry, so strikes are not taken
+    from here: each expiry is listed separately (listed_options)."""
     last = today + timedelta(days=settings.window_days)
-    lo, hi = spot * (1 - settings.strike_band), spot * (1 + settings.strike_band)
     allowed_roots = INDEX_ROOTS.get(ticker)
-    # Prefer SMART for equities and the home exchange for indexes when a class is listed twice.
-    pref = {"SMART": 0, INDEX_EXCHANGE.get(ticker, ""): 0}
-    best: dict[str, dict] = {}
+    # SMART first, then the index's home exchange, then anything else listing the class.
+    pref = {"SMART": 0, INDEX_EXCHANGE.get(ticker, "SMART"): 1}
+    best: dict[str, tuple] = {}
     for row in params:
         root = str(row.get("trading_class") or "").upper()
         if not root:
@@ -594,10 +751,10 @@ def _candidate_specs(ticker: str, params: list[dict], spot: float, today: date,
             continue
         if allowed_roots is None and root != ticker:
             continue                      # adjusted/non-standard series are skipped, as in Schwab
-        rank = pref.get(str(row.get("exchange") or "").upper(), 1)
+        rank = pref.get(str(row.get("exchange") or "").upper(), 2)
         if root not in best or rank < best[root][0]:
             best[root] = (rank, row)
-    specs: list[OptionSpec] = []
+    out = []
     for root, (_, row) in sorted(best.items()):
         try:
             multiplier = int(float(row.get("multiplier") or 100))
@@ -605,7 +762,6 @@ def _candidate_specs(ticker: str, params: list[dict], spot: float, today: date,
             multiplier = 100
         if multiplier != 100:
             continue                      # mini/adjusted multipliers would break the GEX units
-        exchange = str(row.get("exchange") or "SMART").upper()
         expiries = []
         for e in row.get("expirations") or []:
             try:
@@ -614,39 +770,85 @@ def _candidate_specs(ticker: str, params: list[dict], spot: float, today: date,
                 continue
             if today <= d <= last:
                 expiries.append(d)
-        strikes = [float(k) for k in (row.get("strikes") or []) if lo <= float(k) <= hi]
-        for expiry in expiries:
-            for strike in strikes:
-                for right in ("C", "P"):
-                    specs.append(OptionSpec(root, expiry, strike, right, root, exchange, multiplier))
+        if expiries:
+            out.append((root, str(row.get("exchange") or "SMART").upper(), sorted(expiries)))
+    return out
+
+
+async def _stage(name: str, aw):
+    """Await one IBKR step; a timeout names the step instead of blaming the Gateway."""
+    try:
+        return await aw
+    except (asyncio.TimeoutError, TimeoutError):
+        raise SourceError(f"IBKR timed out while {name}: the Gateway is up, but its link to IBKR "
+                          "is slow or dropping (check the network, or retry)") from None
+
+
+async def _listed(client, ticker: str, root: str, exchange: str, expiry: date) -> list[dict]:
+    """Listed contracts for one class/expiry, cached LISTING_TTL_S (listings rarely change intraday)."""
+    key = (root, exchange, expiry)
+    hit = _LISTINGS.get(key)
+    if hit and _time.time() - hit[0] < LISTING_TTL_S:
+        return hit[1]
+    rows = await client.listed_options(_underlying_symbol(OptionSpec(root, expiry, 0.0, "C", root, exchange)),
+                                       root, exchange, expiry)
+    if rows:
+        _LISTINGS[key] = (_time.time(), rows)
+    return rows
+
+
+async def _candidate_specs(client, ticker: str, params: list[dict], spot: float, today: date,
+                           settings: IbkrSettings) -> list[OptionSpec]:
+    """Every listed contract in the window/band, each with its IBKR conId."""
+    lo, hi = spot * (1 - settings.strike_band), spot * (1 + settings.strike_band)
+    jobs = [(root, exchange, expiry) for root, exchange, expiries in _option_classes(ticker, params, today, settings)
+            for expiry in expiries]
+    # One contract-details request per expiry, sent together: on a slow link to IBKR each can take
+    # tens of seconds, so serial listing would multiply that (seen live 2026-12-20).
+    listed = await asyncio.gather(*(_stage(f"listing {ticker} {root} {e:%Y-%m-%d} options",
+                                           _listed(client, ticker, root, ex, e)) for root, ex, e in jobs))
+    specs: list[OptionSpec] = []
+    for (root, exchange, expiry), rows in zip(jobs, listed):
+        for r in rows:
+            try:
+                mult = int(float(r.get("multiplier") or 100))
+            except (TypeError, ValueError):
+                mult = 100
+            k = float(r["strike"])
+            if mult == 100 and lo <= k <= hi and r.get("right") in ("C", "P") and r.get("con_id"):
+                specs.append(OptionSpec(root, expiry, k, r["right"], root, exchange, 100, int(r["con_id"])))
     return specs
 
 
 async def _fetch_with_client(ticker: str, as_of: datetime, cal: TradingCalendar | None,
-                             settings: IbkrSettings, client) -> Chain:
-    from gexlab.sources.alpaca import mid_usable, pair_iv_from_otm
+                             settings: IbkrSettings, client, strict: bool = False) -> Chain:
+    from gexlab.sources.alpaca import pair_iv_from_otm
 
     ticker = ticker.upper()
     warnings: list[str] = []
     in_session = bool(cal is None or cal.market_open(as_of))
     underlying = await client.underlying(ticker)
-    snap = await client.underlying_snapshot(underlying)
-    spot, spot_basis = _spot_from_snapshot(snap, as_of, cal, in_session)
-    if spot is None and not in_session:
-        # Closed market and no close in the snapshot: last daily bar close (never extended hours).
-        bars = await client.historical(ticker, "5 D", "1 day", "TRADES", end=as_of)
-        closes = [b for b in bars if b.get("c")]
-        if closes:
-            close_dt = cal.last_close(as_of) if cal is not None else as_of
-            spot, spot_basis = Spot(closes[-1]["c"], close_dt, "ibkr", basis="regular_close"), "regular_close"
+    if in_session:
+        snap = await client.underlying_snapshot(underlying)
+        spot = _spot_from_snapshot(snap, as_of)
+        mdt = snap.get("market_data_type")
+        if mdt in (3, 4):
+            warnings.append("IBKR sends delayed data for this symbol (market data type "
+                            f"{mdt}): check your IBKR market-data subscriptions.")
+        elif mdt == 2:
+            warnings.append("IBKR sent frozen quotes during the session: check your IBKR "
+                            "market-data subscriptions.")
+    else:
+        # Closed: the regular-session close from the daily bar. The ticker's 'last' includes
+        # extended-hours trades (728.00 vs the 727.39 close on 2026-12-20, seen live), and its
+        # 'close' is not tied to a session date, so the dated RTH bar is used.
+        spot = await _stage(f"reading the {ticker} daily close",
+                            _closing_spot(client, ticker, as_of, cal, warnings))
     if spot is None:
         raise SourceError(f"IBKR returned no {ticker} spot price (check market-data subscriptions)")
-    if snap.get("market_data_type") not in (None, 1):
-        warnings.append(f"IBKR market data type is {snap['market_data_type']} (not live): "
-                        "check your IBKR market-data subscriptions.")
-    params = await client.sec_def_params(ticker, underlying)
+    params = await _stage(f"reading the {ticker} option parameters", client.sec_def_params(ticker, underlying))
     today = ny_today(as_of)
-    specs = _candidate_specs(ticker, params, spot.price, today, settings)
+    specs = await _candidate_specs(client, ticker, params, spot.price, today, settings)
     if not specs:
         raise SourceError(f"IBKR lists no {ticker} options in the 0 to {settings.window_days} day window "
                           f"within {settings.strike_band:.0%} of spot")
@@ -654,41 +856,55 @@ async def _fetch_with_client(ticker: str, as_of: datetime, cal: TradingCalendar 
     if dropped:
         warnings.append(f"IBKR line budget: quoted {len(selected)} of {len(specs)} contracts "
                         f"(nearest strikes per expiry); raise IBKR_MAX_CONTRACTS for the full chain.")
-    quotes = await client.snapshots(selected)
+    quotes = await _stage(f"quoting {len(selected)} {ticker} options", client.snapshots(selected))
     if len(quotes) != len(selected):
         raise SourceError("IBKR snapshot batch returned a different contract count than requested")
     t_ref = valuation_time(cal, as_of, spot.ts if in_session else None)
+    close_dt = cal.last_close(as_of) if (cal is not None and not in_session) else None
     contracts: list[Contract] = []
-    n_model = n_unknown_time = 0
+    n_model = n_unknown_time = n_empty = 0
     for spec, q in zip(selected, quotes):
         bid, ask = clean_quote(q.get("bid"), q.get("ask"))
-        qts = q.get("quote_ts") or q.get("received")
-        if q.get("quote_ts") is None:
+        if bid is None and ask is None:
+            n_empty += 1
+        if close_dt is not None:
+            qts, known = close_dt, False         # frozen closing quote: describes the close, time inferred
+        else:
+            qts, known = q.get("quote_ts") or q.get("received"), q.get("quote_ts") is not None
+        if not known:
             n_unknown_time += 1
         c = Contract(symbol=spec.symbol, root=spec.root, expiry=spec.expiry, settlement=spec.settlement,
                      strike=spec.strike, type=spec.type, multiplier=spec.multiplier,
-                     oi=q.get("open_interest"), oi_source="ibkr" if q.get("open_interest") is not None else None,
                      bid=bid, ask=ask, quote_ts=qts, volume=q.get("volume"))
-        _solve_iv(c, q, spot, t_ref, cal, in_session)
+        if strict and not known:
+            c.invalid_reason = "quote_time_unknown"   # recorder: never an IV without a known quote time
+        else:
+            _solve_iv(c, q, spot, t_ref, cal, in_session, allow_model=not strict)
         if c.iv_source == "ibkr_model":
             n_model += 1
         c.iv_own, c.iv_own_source = c.iv, c.iv_source
         c.iv_ts = qts if c.iv is not None else None
         contracts.append(c)
+    if n_empty == len(contracts):
+        raise SourceError(f"IBKR returned no option quotes for {ticker} (check the options market-data "
+                          "subscription: OPRA for ETFs/stocks, CBOE/Nasdaq index options for SPX/NDX)")
     pair_iv_from_otm(contracts, spot.price)
     if n_model:
         warnings.append(f"{n_model} contracts use IBKR model IV because their bid/ask mid was unusable.")
-    if n_unknown_time:
-        warnings.append(f"{n_unknown_time} contracts carry no IBKR quote timestamp; the snapshot receipt "
-                        "time is used as their quote time.")
-    oi_info = apply_occ_oi(ticker, contracts, as_of, cal)
+    if close_dt is not None:
+        warnings.append("Market closed: IBKR frozen quotes are read as the closing quotes.")
+    elif n_unknown_time:
+        warnings.append(f"{n_unknown_time} contracts carry no IBKR quote time; the receipt time is used.")
+    if n_empty:
+        warnings.append(f"{n_empty} of {len(contracts)} contracts had no IBKR bid or ask (after one retry).")
+    # The OCC download is blocking network I/O: run it off the IBKR event loop.
+    oi_info = await asyncio.to_thread(apply_occ_oi, ticker, contracts, as_of, cal)
     if oi_info.get("fallback_reason"):
-        warnings.append(f"{oi_info['label']}: OCC open interest not used ({oi_info['fallback_reason']}).")
+        warnings.append(f"{oi_info['label']}: {oi_info['fallback_reason']}.")
     oi_dates = Counter(c.oi_date for c in contracts if c.oi_date)
     raw = json.dumps({"spot": spot.price, "quotes": [
-        {"s": s.symbol, "b": q.get("bid"), "a": q.get("ask"), "v": q.get("volume"),
-         "oi": q.get("open_interest")} for s, q in zip(selected, quotes)]},
-        sort_keys=True, separators=(",", ":")).encode()
+        {"s": s.symbol, "b": q.get("bid"), "a": q.get("ask"), "v": q.get("volume")}
+        for s, q in zip(selected, quotes)]}, sort_keys=True, separators=(",", ":")).encode()
     return Chain(ticker=ticker, as_of=as_of, spot=spot, feed="ibkr", contracts=contracts,
                  oi_date=max(oi_dates) if oi_dates else None,
                  source_ts=max((c.quote_ts for c in contracts if c.quote_ts), default=spot.ts),
@@ -697,27 +913,39 @@ async def _fetch_with_client(ticker: str, as_of: datetime, cal: TradingCalendar 
                  valuation_ts=t_ref, oi_source=oi_info.get("source"), oi_info=oi_info)
 
 
-def _spot_from_snapshot(snap: dict, as_of: datetime, cal: TradingCalendar | None,
-                        in_session: bool) -> tuple[Spot | None, str | None]:
-    if in_session:
-        price = snap.get("last")
-        if price is None and snap.get("bid") and snap.get("ask"):
-            price = 0.5 * (snap["bid"] + snap["ask"])
-        if price:
-            return Spot(price, snap.get("quote_ts") or snap.get("received") or as_of, "ibkr"), "last_trade"
-        return None, None
-    price = snap.get("close") or snap.get("last")
+def _spot_from_snapshot(snap: dict, as_of: datetime) -> Spot | None:
+    """In-session spot: last trade, else the bid/ask mid."""
+    price = snap.get("last")
+    if price is None and snap.get("bid") and snap.get("ask"):
+        price = 0.5 * (snap["bid"] + snap["ask"])
     if price:
-        close_dt = cal.last_close(as_of) if cal is not None else as_of
-        return Spot(price, close_dt, "ibkr", basis="regular_close"), "regular_close"
-    return None, None
+        return Spot(price, snap.get("quote_ts") or snap.get("received") or as_of, "ibkr")
+    return None
+
+
+async def _closing_spot(client, ticker: str, as_of: datetime, cal: TradingCalendar | None,
+                        warnings: list[str]) -> Spot | None:
+    """Closed market: the last regular-session daily close (never extended hours)."""
+    bars = await client.historical(ticker, "10 D", "1 day", "TRADES", end=None)
+    closes = [b for b in bars if b.get("c") and b.get("t")]
+    if not closes:
+        return None
+    close_dt = cal.last_close(as_of) if cal is not None else as_of
+    want = close_dt.astimezone(NY).date().isoformat()
+    hit = [b for b in closes if str(b["t"])[:10] == want]
+    bar = hit[-1] if hit else closes[-1]
+    if not hit:
+        warnings.append(f"IBKR has no {ticker} daily bar for {want}; the latest close "
+                        f"({str(bar['t'])[:10]}) is used as spot.")
+    return Spot(bar["c"], close_dt, "ibkr", basis="regular_close")
 
 
 def _solve_iv(c: Contract, q: dict, spot: Spot, t_ref: datetime, cal: TradingCalendar | None,
-              in_session: bool) -> None:
+              in_session: bool, allow_model: bool = True) -> None:
     """IV policy identical to the OPRA path: solve from the mid, vendor IV only as fallback.
 
-    A quote stamped far from the spot (or after receipt) is never solved against that spot."""
+    A quote stamped far from the spot (or after receipt) is never solved against that spot.
+    allow_model=False (strict/recorder): IBKR's model IV carries no quote time, so it is not used."""
     from gexlab.sources.alpaca import mid_usable
     received = q.get("received")
     qts = c.quote_ts
@@ -740,7 +968,7 @@ def _solve_iv(c: Contract, q: dict, spot: Spot, t_ref: datetime, cal: TradingCal
     else:
         c.invalid_reason = "quote_spot_misaligned"
     model_iv = q.get("model_iv")
-    if model_iv is not None and iv_ok(model_iv):
+    if allow_model and model_iv is not None and iv_ok(model_iv):
         c.iv, c.iv_source, c.invalid_reason = float(model_iv), "ibkr_model", None
 
 
@@ -748,55 +976,42 @@ def apply_occ_oi(ticker: str, contracts: list[Contract], as_of: datetime,
                  cal: TradingCalendar | None, fetch=None) -> dict:
     """OCC prior-session open interest over IBKR quotes, joined by OCC symbol.
 
-    Same source and methodology as the Alpaca path (sources/occ.py); only the fallback
-    provenance differs (IBKR's own open interest instead of Alpaca's). Never raises."""
+    Same source and methodology as the Alpaca path (sources/occ.py). IBKR sends no open interest
+    for individual option contracts, so there is no vendor fallback: when OCC is unavailable the
+    contracts carry no open interest and the returned info says why. Never raises."""
     from gexlab.sources import occ as occ_mod
     from gexlab.sources.cboe import _fmt_day
 
-    def _ibkr_info(reason: str | None) -> dict:
-        dates = [c.oi_date for c in contracts if c.oi is not None and c.oi_date]
-        d = max(dates) if dates else None
-        for c in contracts:
-            if c.oi is not None:
-                c.oi_source = "ibkr"
-        return {"source": "ibkr", "basis": "reported", "label": f"OI: IBKR ({_fmt_day(d)})",
-                "oi_date": d, "alpaca_oi_date": None, "fallback_reason": reason,
-                "matched": 0, "total": len(contracts), "differ_frac": None, "payload_ts": None,
-                "mixed": False, "oi_date_min": min(dates) if dates else None, "oi_dates": {}}
+    def _none(reason: str) -> dict:
+        return {"source": None, "basis": None, "label": "OI: unavailable", "oi_date": None,
+                "alpaca_oi_date": None, "fallback_reason": reason, "matched": 0,
+                "total": len(contracts), "differ_frac": None, "payload_ts": None, "mixed": False,
+                "oi_date_min": None, "oi_dates": {}}
 
-    # Date IBKR's own OI as the prior session (it is not intraday-live either).
+    if config.OI_SOURCE != "occ":
+        return _none(f"OI_SOURCE is {config.OI_SOURCE!r}; the IBKR provider only uses OCC open interest")
+    try:
+        text, fetched = fetch(ticker) if fetch is not None else occ_mod.fetch_series(ticker)
+    except RuntimeError as e:
+        return _none(f"OCC unavailable ({e})")
+    occ_oi = occ_mod.parse_series(text)
+    matched = [c for c in contracts if c.symbol in occ_oi]
+    if not matched:
+        return _none(f"OCC lists none of the {len(contracts)} IBKR contracts")
     inferred = None
     if cal is not None:
         try:
             inferred = cal.prev_session(cal.latest_session_on_or_before(ny_today(as_of))).isoformat()
         except (ValueError, KeyError, IndexError):
             inferred = None
-    for c in contracts:
-        if c.oi is not None and not c.oi_date:
-            c.oi_date, c.oi_basis = inferred, "reported"
-    if config.OI_SOURCE != "occ":
-        return _ibkr_info(None)
-    try:
-        text, fetched = fetch(ticker) if fetch is not None else occ_mod.fetch_series(ticker)
-    except RuntimeError as e:
-        return _ibkr_info(f"OCC unavailable ({e})")
-    occ_oi = occ_mod.parse_series(text)
-    matched = [c for c in contracts if c.symbol in occ_oi]
-    held = [c for c in contracts if c.oi]
-    held_matched = sum(1 for c in held if c.symbol in occ_oi)
-    if not matched or (held and held_matched < config.OCC_OI_MIN_MATCH * len(held)):
-        return _ibkr_info(f"OCC lists {held_matched} of the {len(held)} contracts with open interest")
     oi_date = occ_mod.oi_date_for(cal, fetched, as_of) or inferred
-    for c in contracts:
-        if c.symbol in occ_oi:
-            c.oi, c.oi_date, c.oi_basis, c.oi_source = occ_oi[c.symbol], oi_date, "reported", "occ"
-        elif c.oi is not None:
-            c.oi_source = "ibkr"
+    for c in matched:
+        c.oi, c.oi_date, c.oi_basis, c.oi_source = occ_oi[c.symbol], oi_date, "reported", "occ"
     mixed = len(matched) < len(contracts)
     label = f"OI: OCC ({_fmt_day(oi_date)}, prior session)"
     if mixed:
-        label += f" + IBKR on {len(contracts) - len(matched)} contracts"
-    dates = [c.oi_date for c in contracts if c.oi is not None and c.oi_date]
+        label += f"; none for {len(contracts) - len(matched)} contracts"
+    dates = [c.oi_date for c in matched if c.oi_date]
     return {"source": "occ", "basis": "inferred", "label": label, "oi_date": oi_date,
             "alpaca_oi_date": None, "fallback_reason": None, "matched": len(matched),
             "total": len(contracts), "differ_frac": None, "payload_ts": fetched.isoformat(),
@@ -806,36 +1021,52 @@ def apply_occ_oi(ticker: str, contracts: list[Contract], as_of: datetime,
 
 # ---------------------------------------------------------------- sync entry points
 
-def _run(coro, settings: IbkrSettings, scope: str):
-    """Run a coroutine on the IBKR loop with a hard timeout; failures become SourceError + cooldown."""
+def _run(coro, settings: IbkrSettings, scope: str, timeout: float | None = None):
+    """Run a coroutine on the IBKR loop with a hard timeout. Success clears the scope's failure;
+    a failure becomes SourceError plus a per-scope cooldown."""
     if cooling_down(scope):
+        coro.close()
         raise SourceError(_FAILS[scope.upper()]["last_error"] or "IBKR is cooling down after a failure")
     try:
-        return _loop().run(coro, timeout=settings.request_timeout_s + settings.connect_timeout_s + 30)
-    except SourceError:
+        out = _loop().run(coro, timeout=timeout or settings.request_timeout_s + settings.connect_timeout_s + 30)
+    except SourceError as e:
+        _fail(scope, str(e))
         raise
     except Exception as e:  # noqa: BLE001 - connection refused, timeout, pacing: one plain message
         _drop_connection()
-        msg = (f"IBKR request failed ({type(e).__name__}): is TWS/IB Gateway running at "
-               f"{settings.host}:{settings.port} with the API enabled?")
+        if isinstance(e, (ConnectionError, OSError)) and not isinstance(e, TimeoutError):
+            msg = (f"IBKR connection failed ({type(e).__name__}): is TWS/IB Gateway running at "
+                   f"{settings.host}:{settings.port} with the API enabled?")
+        else:
+            msg = (f"IBKR did not answer in time ({type(e).__name__}): the Gateway at "
+                   f"{settings.host}:{settings.port} or its link to IBKR is slow; retrying later")
         _fail(scope, msg)
         raise SourceError(msg) from None
+    _ok(scope)
+    return out
+
+
+def _client(settings: IbkrSettings, client):
+    async def _make():
+        return client or _RealClient(await _connect(settings), settings)
+    return _make()
 
 
 def fetch_chain(ticker: str, as_of: datetime, cal: TradingCalendar | None,
-                settings: IbkrSettings | None = None, client=None) -> Chain:
-    """One 0-7 day chain from IBKR. Serialized: market-data lines are one shared budget."""
+                settings: IbkrSettings | None = None, client=None, strict: bool = False) -> Chain:
+    """One 0-7 day chain from IBKR. Serialized: market-data lines are one shared budget.
+
+    strict=True (recorder, diagnose): no IV without a known quote time, no IBKR model IV."""
     settings = settings or load_settings()
     if not installed() and client is None:
         raise SourceError("The ib_async package is missing: run setup again")
-    with _LOCK:
-        try:
-            ch = _run(_fetch_chain_async(ticker, as_of, cal, settings, client), settings, ticker)
-        except SourceError as e:
-            _fail(ticker, str(e))
-            raise
-    _ok(ticker, as_of)
-    return ch
+
+    async def _go():
+        c = await _client(settings, client)
+        return await _fetch_with_client(ticker, as_of, cal, settings, c, strict=strict)
+
+    with _LINES_LOCK:       # a cold start lists every expiry first: allow two request timeouts
+        return _run(_go(), settings, ticker, timeout=2 * settings.request_timeout_s + settings.connect_timeout_s + 30)
 
 
 def minute_bars(ticker: str, day: date, settings: IbkrSettings | None = None, client=None) -> list[dict]:
@@ -843,7 +1074,7 @@ def minute_bars(ticker: str, day: date, settings: IbkrSettings | None = None, cl
     settings = settings or load_settings()
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         end = datetime.combine(day + timedelta(days=1), time.min, NY).astimezone(UTC)
         rows = await c.historical(ticker.upper(), "2 D", "1 min", "TRADES", end=end)
         out = []
@@ -854,8 +1085,7 @@ def minute_bars(ticker: str, day: date, settings: IbkrSettings | None = None, cl
                 out.append({"t": t, "o": vals[0], "h": vals[1], "l": vals[2], "c": vals[3]})
         return out
 
-    with _LOCK:
-        return _run(_go(), settings, f"{ticker} bars")
+    return _run(_go(), settings, f"{ticker} bars")     # no market-data lines: no lock
 
 
 def daily_bars(symbol: str, start: date, end: date, adjustment: str = "raw",
@@ -871,29 +1101,34 @@ def daily_bars(symbol: str, start: date, end: date, adjustment: str = "raw",
     duration = f"{days} D" if days <= 365 else f"{math.ceil(days / 365)} Y"
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         end_dt = datetime.combine(end + timedelta(days=1), time.min, NY).astimezone(UTC)
-        rows = await c.historical(symbol.upper(), duration, "1 day", what, end=end_dt)
+        # ADJUSTED_LAST takes no end time in the TWS API (it must be "now").
+        rows = await c.historical(symbol.upper(), duration, "1 day", what,
+                                  end=None if what == "ADJUSTED_LAST" else end_dt)
         return [b for b in rows if b.get("t") and start.isoformat() <= str(b["t"])[:10] <= end.isoformat()]
 
-    with _LOCK:
-        return _run(_go(), settings, f"{symbol} daily")
+    return _run(_go(), settings, f"{symbol} daily")
 
 
 def calendar(around: date | None = None, settings: IbkrSettings | None = None,
              client=None) -> TradingCalendar:
-    """Exchange calendar from IBKR liquid hours for SPY (merged over the weekday fallback)."""
+    """Exchange calendar: IBKR liquid hours for SPY over the NYSE holiday rules.
+
+    Raises SourceError when IBKR publishes no usable session, so the service falls back to its
+    labeled weekday calendar instead of saving a guess as an exchange calendar."""
     settings = settings or load_settings()
     around = around or date.today()
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         return await c.contract_details("SPY")
 
-    with _LOCK:
-        details = _run(_go(), settings, "calendar")
-    cal = calendar_from_liquid_hours(details.get("liquid_hours") or details.get("trading_hours"),
-                                     details.get("time_zone"), around)
+    details = _run(_go(), settings, "calendar")
+    text = details.get("liquid_hours") or details.get("trading_hours")
+    if not parse_liquid_hours(text, details.get("time_zone")):
+        raise SourceError("IBKR returned no readable trading hours for SPY")
+    cal = calendar_from_liquid_hours(text, details.get("time_zone"), around)
     cal.fetched_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return cal
 
@@ -902,17 +1137,16 @@ def latest_trade(ticker: str, settings: IbkrSettings | None = None, client=None)
     settings = settings or load_settings()
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         underlying = await c.underlying(ticker.upper())
         snap = await c.underlying_snapshot(underlying)
-        price = snap.get("last") or (0.5 * (snap["bid"] + snap["ask"])
-                                      if snap.get("bid") and snap.get("ask") else None)
-        if not price:
+        spot = _spot_from_snapshot(snap, datetime.now(UTC))
+        if spot is None:
             raise SourceError(f"IBKR returned no latest price for {ticker}")
-        return Spot(price, snap.get("quote_ts") or snap.get("received") or datetime.now(UTC), "ibkr")
+        return spot
 
-    with _LOCK:
-        return _run(_go(), settings, ticker)
+    with _LINES_LOCK:
+        return _run(_go(), settings, f"{ticker} price")
 
 
 def trade_at(ticker: str, at: datetime, lookback_s: float,
@@ -921,7 +1155,7 @@ def trade_at(ticker: str, at: datetime, lookback_s: float,
     settings = settings or load_settings()
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         rows = await c.historical(ticker.upper(), "1 D", "1 min", "TRADES", end=at)
         best = None
         for b in rows:
@@ -930,8 +1164,7 @@ def trade_at(ticker: str, at: datetime, lookback_s: float,
                 best = Spot(b["c"], t, "ibkr")
         return best
 
-    with _LOCK:
-        return _run(_go(), settings, ticker)
+    return _run(_go(), settings, f"{ticker} price")
 
 
 def quarterly_quotes(index: str, expiry: date, lo: float, hi: float, as_of: datetime,
@@ -942,22 +1175,25 @@ def quarterly_quotes(index: str, expiry: date, lo: float, hi: float, as_of: date
     root = config.FUTURES[index]["option_root"]
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         underlying = await c.underlying(index)
-        snap = await c.underlying_snapshot(underlying)
-        spot, _ = _spot_from_snapshot(snap, as_of, cal, bool(cal is None or cal.market_open(as_of)))
+        if cal is None or cal.market_open(as_of):
+            spot = _spot_from_snapshot(await c.underlying_snapshot(underlying), as_of)
+        else:
+            spot = await _closing_spot(c, index, as_of, cal, [])
         if spot is None:
             raise SourceError(f"IBKR returned no {index} level")
         params = await c.sec_def_params(index, underlying)
+        exchanges = sorted({str(r.get("exchange") or "SMART").upper() for r in params
+                            if str(r.get("trading_class") or "").upper() == root},
+                           key=lambda e: (e != "SMART", e))
+        if not exchanges:
+            raise SourceError(f"IBKR lists no {root} options")
         specs = []
-        for row in params:
-            if str(row.get("trading_class") or "").upper() != root:
-                continue
-            for k in row.get("strikes") or []:
-                if lo <= float(k) <= hi:
-                    for right in ("C", "P"):
-                        specs.append(OptionSpec(root, expiry, float(k), right, root,
-                                                str(row.get("exchange") or "SMART").upper(), 100))
+        for r in await _listed(c, index, root, exchanges[0], expiry):
+            k = float(r["strike"])
+            if lo <= k <= hi and r.get("right") in ("C", "P") and r.get("con_id"):
+                specs.append(OptionSpec(root, expiry, k, r["right"], root, exchanges[0], 100, int(r["con_id"])))
         selected, _dropped = select_contracts(specs, spot.price, settings.max_contracts)
         quotes = await c.snapshots(selected)
         snaps = {}
@@ -967,7 +1203,7 @@ def quarterly_quotes(index: str, expiry: date, lo: float, hi: float, as_of: date
                 snaps[spec.symbol] = {"latestQuote": {"bp": bid, "ap": ask}}
         return spot, snaps
 
-    with _LOCK:
+    with _LINES_LOCK:
         return _run(_go(), settings, f"{index} futures")
 
 
@@ -975,11 +1211,10 @@ def search_symbols(query: str, settings: IbkrSettings | None = None, client=None
     settings = settings or load_settings()
 
     async def _go():
-        c = client or _RealClient(await _connect(settings), settings)
+        c = await _client(settings, client)
         return await c.search(query)
 
-    with _LOCK:
-        return _run(_go(), settings, "search")
+    return _run(_go(), settings, "search")
 
 
 def _parse_bar_time(s) -> datetime | None:

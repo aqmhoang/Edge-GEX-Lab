@@ -1,14 +1,14 @@
 """IBKR source tests: mocked client, no Gateway, no network, no orders.
 
 The fake client implements the same small async surface _fetch_with_client uses
-(underlying / underlying_snapshot / sec_def_params / snapshots / historical), so
+(underlying / underlying_snapshot / sec_def_params / listed_options / snapshots / historical), so
 chain mapping, IV policy, line-budget selection and the OCC join are exercised
 exactly as in production. Live verification needs Martin's Gateway: tools/ibkr_smoke.py.
 """
 from __future__ import annotations
 
 import inspect
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
@@ -51,6 +51,9 @@ class FakeClient:
         self.trading_class, self.exchange = trading_class, exchange
         self.requests = 0
         self.snapshot_batches = []
+        self.listed_calls = []
+        self.unlisted = set()
+        self.daily_close = 598.0
 
     async def underlying(self, ticker):
         self.requests += 1
@@ -67,7 +70,18 @@ class FakeClient:
         return [{"exchange": self.exchange, "trading_class": self.trading_class, "multiplier": "100",
                  "expirations": list(self.expirations), "strikes": list(self.strikes)}]
 
+    async def listed_options(self, symbol, trading_class, exchange, expiry):
+        self.requests += 1
+        self.listed_calls.append((symbol, trading_class, exchange, expiry))
+        if expiry.strftime("%Y%m%d") not in self.expirations or trading_class != self.trading_class:
+            return []
+        return [{"strike": float(k), "right": r, "con_id": 1000 + i, "multiplier": "100",
+                 "expiry": expiry.strftime("%Y%m%d")}
+                for i, (k, r) in enumerate((k, r) for k in self.strikes for r in ("C", "P"))
+                if (expiry, float(k)) not in self.unlisted]
+
     async def snapshots(self, specs):
+        assert all(s.con_id for s in specs), "every quoted contract carries its conId"
         self.snapshot_batches.append(len(specs))
         self.requests += len(specs)
         out = []
@@ -81,7 +95,9 @@ class FakeClient:
 
     async def historical(self, ticker, duration, bar_size, what, end=None):
         self.requests += 1
-        return [{"t": "2026-12-18T04:00:00Z", "o": 598, "h": 602, "l": 597, "c": 598.0,
+        return [{"t": "2026-12-17T04:00:00Z", "o": 590, "h": 595, "l": 589, "c": 591.0,
+                 "v": 40_000_000, "vw": 592.0},
+                {"t": "2026-12-18T04:00:00Z", "o": 598, "h": 602, "l": 597, "c": self.daily_close,
                  "v": 50_000_000, "vw": 599.5}]
 
 
@@ -90,6 +106,7 @@ class FakeClient:
 def test_settings_defaults_and_readonly_guard():
     s = ibkr.load_settings({})
     assert (s.host, s.port, s.client_id, s.readonly) == ("127.0.0.1", 7497, 17, True)
+    assert s.market_data_type == 2          # frozen: live when open, closing quotes when closed
     s = ibkr.load_settings({"IBKR_PORT": "4001", "IBKR_MAX_LINES": "50"})
     assert (s.port, s.max_lines) == (4001, 50)
     with pytest.raises(SourceError):
@@ -149,6 +166,34 @@ def test_batches_respect_line_budget():
     assert [len(b) for b in ibkr.batches([], 90)] == []
 
 
+def test_parse_liquid_hours_new_format_seen_live():
+    # Exactly what IB Gateway (server version 228) returned on 2026-12-20.
+    text = ("20261220:CLOSED;20261221:0930-20261221:1600;20261222:0930-20261222:1600;"
+            "20261223:0930-20261223:1600;20261224:0930-20261224:1300")
+    sessions = ibkr.parse_liquid_hours(text, "US/Eastern")
+    assert sessions[date(2026, 12, 21)].close == time(16, 0)
+    assert sessions[date(2026, 12, 24)].close == time(13, 0)
+    assert date(2026, 12, 20) not in sessions
+    # an overnight span is not a regular session
+    assert not ibkr.parse_liquid_hours("20261221:2000-20261222:0350", "US/Eastern")
+
+
+def test_nyse_rules_holidays_and_early_closes():
+    holidays, early = ibkr.nyse_rules(2026)
+    assert {date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3), date(2026, 5, 25),
+            date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7), date(2026, 11, 26),
+            date(2026, 12, 25)} == holidays
+    assert early == {date(2026, 11, 27): time(13, 0), date(2026, 12, 24): time(13, 0)}
+    h27, _ = ibkr.nyse_rules(2027)
+    assert date(2027, 3, 26) in h27 and date(2027, 12, 24) in h27     # Good Friday; Christmas on Saturday
+    assert date(2027, 12, 31) not in h27                              # Saturday New Year 2028 is not observed
+
+
+def test_calendar_without_ibkr_hours_is_degraded():
+    cal = ibkr.calendar_from_liquid_hours("", None, date(2026, 12, 21))
+    assert cal.source == "weekday_fallback" and not cal.exchange
+
+
 def test_parse_liquid_hours_and_calendar():
     text = "20261221:0930-1600;20261222:0930-1600;20261224:0930-1300;20261225:CLOSED"
     sessions = ibkr.parse_liquid_hours(text, "America/New_York")
@@ -159,6 +204,9 @@ def test_parse_liquid_hours_and_calendar():
     assert not cal.is_session(date(2026, 12, 25))            # holiday dropped from weekday fallback
     assert cal.is_session(date(2026, 12, 18))                # past weekday still known (OI date)
     assert cal.prev_session(date(2026, 12, 21)) == date(2026, 12, 18)
+    assert not cal.is_session(date(2026, 11, 26))            # Thanksgiving, outside IBKR's window
+    assert cal.close_time(date(2026, 11, 27)) == time(13, 0)
+    assert not cal.is_session(date(2027, 1, 1))              # New Year, beyond IBKR's week
 
 
 # ---------------------------------------------------------------- chain mapping
@@ -181,6 +229,7 @@ def test_fetch_chain_maps_quotes_iv_and_occ(monkeypatch):
     calls = [c for c in ch.contracts if c.type == "call"]
     assert all(c.oi == 111 for c in calls)
     assert ch.complete and ch.requests > 0
+    assert ch.oi_info["source"] == "occ"
 
 
 
@@ -214,24 +263,97 @@ def test_fetch_chain_index_roots_and_settlement():
     assert all(c.symbol.startswith("SPXW2612") for c in ch.contracts)
 
 
-def test_occ_fallback_keeps_ibkr_oi():
+def test_occ_unavailable_means_no_open_interest():
+    # IBKR sends no open interest for option contracts, so there is nothing to fall back to.
+    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), client=FakeClient())
+    assert ch.oi_info["source"] is None and "OCC unavailable" in ch.oi_info["fallback_reason"]
+    assert all(c.oi is None for c in ch.contracts)
+    assert any("OI: unavailable" in w for w in ch.warnings)
+
+
+def test_only_listed_contracts_are_quoted():
+    # sec-def strikes are a union over expiries; a strike missing from one expiry is never quoted
     fake = FakeClient()
-
-    def boom(ticker):
-        raise RuntimeError("OCC down")
-
+    fake.unlisted = {(date(2026, 12, 23), 610.0)}
     ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), client=fake)
-    # default OCC path may hit the network in this sandbox; force the fallback directly instead
-    info = ibkr.apply_occ_oi("SPY", ch.contracts, AS_OF, CAL, fetch=boom)
-    assert info["source"] == "ibkr" and "OCC unavailable" in info["fallback_reason"]
-    assert all(c.oi == 1000 and c.oi_source == "ibkr" for c in ch.contracts)
+    assert len(ch.contracts) == 3 * 7 * 2 - 2
+    assert not any(c.expiry == date(2026, 12, 23) and c.strike == 610 for c in ch.contracts)
+    assert {(t, e) for _, t, e, _ in fake.listed_calls} == {("SPY", "SMART")}
+    n = len(fake.listed_calls)
+    ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), client=fake)
+    assert len(fake.listed_calls) == n                       # listings cached
+
+
+def test_closed_market_spot_is_last_daily_close_and_quotes_are_closing():
+    closed = datetime(2026, 12, 20, 18, 0, tzinfo=UTC)      # Sunday
+    fake = FakeClient()
+    ch = ibkr.fetch_chain("SPY", closed, CAL, settings=settings(), client=fake)
+    # spot is the dated regular-session daily close, not the ticker's last/close fields
+    assert ch.spot.price == 598.0 and ch.spot.basis == "regular_close"
+    close_dt = CAL.last_close(closed)
+    assert ch.spot.ts == close_dt and all(c.quote_ts == close_dt for c in ch.contracts)
+    assert any("frozen quotes" in w for w in ch.warnings)
+    assert sum(1 for c in ch.contracts if c.iv_source == "solved_mid") > 0
+
+
+def test_strict_drops_inferred_times_and_model_iv():
+    closed = datetime(2026, 12, 20, 18, 0, tzinfo=UTC)
+    ch = ibkr.fetch_chain("SPY", closed, CAL, settings=settings(), client=FakeClient(), strict=True)
+    assert all(c.iv_own is None and c.invalid_reason == "quote_time_unknown" for c in ch.contracts)
+    bad = ibkr.occ_symbol("SPY", date(2026, 12, 21), "C", 600)
+    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), strict=True,
+                          client=FakeClient(overrides={bad: {"bid": 0, "ask": 0, "model_iv": 0.25}}))
+    assert {c.symbol: c for c in ch.contracts}[bad].iv_own_source is None
+
+
+def test_no_option_quotes_is_an_error():
+    fake = FakeClient()
+    fake.overrides = {ibkr.occ_symbol("SPY", datetime.strptime(e, "%Y%m%d").date(), r, k):
+                      {"bid": None, "ask": None}
+                      for e in fake.expirations for k in fake.strikes for r in "CP"}
+    with pytest.raises(SourceError, match="no option quotes"):
+        ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), client=fake)
+
+
+def test_success_clears_status_error():
+    ibkr._fail("SPY bars", "boom")
+    assert ibkr._STATE["last_error"]
+    ibkr._ok("SPY bars")
+    assert ibkr._STATE["last_error"] is None
+
+
+def test_streaming_batch_reads_early_and_cancels():
+    import asyncio
+    nan = float("nan")
+
+    class T:
+        def __init__(self, c):
+            self.contract, self.bid, self.ask, self.last, self.close = c, nan, nan, nan, nan
+
+    class IB:
+        def __init__(self):
+            self.req, self.cancelled = [], []
+
+        def reqMktData(self, c, generic, snapshot):
+            assert snapshot is False                         # generic ticks + snapshot = error 321
+            t = T(c)
+            t.bid, t.ask = 1.0, 1.1
+            self.req.append(generic)
+            return t
+
+        def cancelMktData(self, c):
+            self.cancelled.append(c)
+
+    ib = IB()
+    rows = asyncio.run(ibkr._snapshots(ib, ["a", "b"], settings(snapshot_wait_s=10.0)))
+    assert [r["bid"] for r in rows] == [1.0, 1.0] and ib.cancelled == ["a", "b"]
 
 
 def test_daily_and_minute_bars_shapes():
     fake = FakeClient()
     rows = ibkr.daily_bars("SPY", date(2026, 12, 1), date(2026, 12, 21),
                            settings=settings(), client=fake)
-    assert rows and rows[0]["vw"] == 599.5 and rows[0]["v"] == 50_000_000
+    assert rows and rows[-1]["vw"] == 599.5 and rows[-1]["v"] == 50_000_000
 
 
 # ---------------------------------------------------------------- service wiring
@@ -239,9 +361,9 @@ def test_daily_and_minute_bars_shapes():
 def test_service_routes_to_ibkr(monkeypatch):
     monkeypatch.setenv("DATA_PROVIDER", "ibkr")
     fake = FakeClient()
+    real = ibkr.fetch_chain
     monkeypatch.setattr(ibkr, "fetch_chain",
-                        lambda t, now, cal: ibkr.fetch_chain.__wrapped__(t, now, cal, settings(), fake)
-                        if hasattr(ibkr.fetch_chain, "__wrapped__") else _direct(t, now, cal, fake))
+                        lambda t, now, cal, strict=False: real(t, now, cal, settings(), fake, strict=strict))
     ch = service.fetch_chain("SPY", now=AS_OF, cal=CAL)
     assert ch.feed == "ibkr" and ch.contracts
     assert all(c.gamma is not None or not c.valid for c in ch.contracts)   # finalized by service
@@ -250,14 +372,53 @@ def test_service_routes_to_ibkr(monkeypatch):
     assert any(r["id"] == "ibkr" and r["required"] for r in sources["sources"])
 
 
-def _direct(ticker, now, cal, fake):
-    # call the real implementation with the fake client (service passes no client)
-    import gexlab.sources.ibkr as mod
-    return mod._run(mod._fetch_chain_async(ticker, now, cal, settings(), fake), settings(), ticker)
-
-
 def test_status_never_connects(monkeypatch):
     st = ibkr.status()
     assert st["id"] == "ibkr" and st["state"] in ("standby", "configured", "not_installed", "error")
     monkeypatch.setenv("DATA_PROVIDER", "ibkr")
     assert ibkr.status()["state"] in ("configured", "connected", "error", "not_installed")
+
+
+def test_timeout_names_the_stage():
+    import asyncio
+
+    class Slow(FakeClient):
+        async def listed_options(self, *a):
+            raise asyncio.TimeoutError()
+
+    with pytest.raises(SourceError, match="timed out while listing SPY SPY"):
+        ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(), client=Slow())
+
+
+def test_streaming_batch_waits_while_quotes_keep_arriving():
+    import asyncio
+    nan = float("nan")
+
+    class T:
+        def __init__(self, c):
+            self.contract, self.bid, self.ask, self.last, self.close = c, nan, nan, nan, nan
+
+    class IB:
+        def __init__(self):
+            self.tickers = []
+
+        def reqMktData(self, c, generic, snapshot):
+            self.tickers.append(T(c))
+            return self.tickers[-1]
+
+        def cancelMktData(self, c):
+            pass
+
+    async def go():
+        ib = IB()
+        async def fill_slowly():
+            for t in ib.tickers:             # one line every 0.15 s: slower than the wait in total
+                await asyncio.sleep(0.15)
+                t.bid, t.ask = 1.0, 1.1
+        task = asyncio.ensure_future(fill_slowly())
+        rows = await ibkr._snapshots(ib, list("abcdef"), settings(snapshot_wait_s=0.4))
+        await task
+        return rows
+
+    rows = asyncio.run(go())
+    assert all(r["bid"] == 1.0 for r in rows)                # 0.9 s total > 0.4 s wait: still all read

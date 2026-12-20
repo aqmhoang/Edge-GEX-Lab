@@ -221,8 +221,9 @@ shortcut at the new folder.
 | `GEXLAB_RECAP_MODEL` (environment variable, not `.env`) | Optional model name passed to your `claude` CLI for "Explain this map". |
 | `DATA_PROVIDER` | Fork addition: `alpaca` (default, upstream behaviour) or `ibkr` (Interactive Brokers live data for every ticker; see below). |
 | `IBKR_HOST`, `IBKR_PORT`, `IBKR_CLIENT_ID` | Where TWS/IB Gateway listens. Defaults `127.0.0.1`, `7497` (TWS paper; TWS live 7496, Gateway paper 4002, Gateway live 4001), client `17` (must be unique per API client). No credentials: TWS/Gateway holds the login. |
-| `IBKR_MAX_LINES`, `IBKR_MAX_CONTRACTS` | Market-data budget per refresh: concurrent snapshot lines per batch (default 90) and contracts quoted per chain (default 600, nearest strikes per expiry; truncation is labeled on the map). |
-| `IBKR_MARKET_DATA_TYPE` | IBKR market data type: `1` live (default), `2` frozen, `3` delayed, `4` delayed-frozen. Anything but live is labeled on the map. |
+| `IBKR_MAX_LINES`, `IBKR_MAX_CONTRACTS` | Market-data budget per refresh: concurrent market-data lines per batch (default 90) and contracts quoted per chain (default 600, nearest strikes per expiry; truncation is labeled on the map). |
+| `IBKR_MARKET_DATA_TYPE` | IBKR market data type: `2` frozen (default: live while the market is open, the closing quotes when it is closed), `1` live only, `3` delayed, `4` delayed-frozen. Delayed data, or frozen data during the session, is labeled on the map. |
+| `IBKR_SNAPSHOT_WAIT_S`, `IBKR_REQUEST_TIMEOUT_S` | Most a quote batch waits for its first quotes (default 4 s; batches end as soon as every line has quoted) and the per-request timeout (default 60 s; raise it on a slow or mobile connection). |
 
 ## How it works
 
@@ -309,13 +310,15 @@ support, not an execution tool.
 
 You need IBKR market-data subscriptions for what you open: US equity/ETF options (OPRA) for
 SPY/QQQ/stocks, and index-option data for SPX/NDX. Without them IBKR returns delayed or empty
-quotes, which the map labels. Open interest still comes from OCC (prior session, joined by OCC
-symbol); IBKR's own open interest is the labeled fallback, because live quotes do not make open
-interest intraday-live. IV is solved from the bid/ask mid like the OPRA path; IBKR model IV is
-only a fallback and is labeled.
+quotes, which the map labels. Open interest comes from OCC only (prior session, joined by OCC
+symbol): IBKR sends no open interest for individual option contracts, so when OCC is unreachable
+the map shows no open interest and says why. IV is solved from the bid/ask mid like the OPRA path;
+IBKR model IV is only a fallback and is labeled. When the market is closed, spot is the last
+regular-session daily close and option quotes are IBKR's frozen closing quotes.
 
-IBKR limits shape the fetch: snapshots rotate in batches of `IBKR_MAX_LINES` (default 90)
-concurrent lines, and at most `IBKR_MAX_CONTRACTS` (default 600) contracts are quoted per
+IBKR limits shape the fetch: the listed contracts of each expiry are read once (one request per
+expiry, cached 30 minutes), then quoted with short streaming subscriptions in batches of
+`IBKR_MAX_LINES` (default 90) concurrent lines, each cancelled as soon as it has quoted, and at most `IBKR_MAX_CONTRACTS` (default 600) contracts are quoted per
 refresh, nearest strikes per expiry first. When a chain is truncated the map says so and the
 chain is marked incomplete. Raise the budget only as far as your account's market-data lines
 allow. One chain fetches at a time, so opening several tickers queues refreshes rather than

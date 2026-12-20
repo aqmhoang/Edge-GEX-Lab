@@ -43,13 +43,40 @@ any code change.
   fork carries this work, based on upstream `main` at `dc60924` (Edge GEX Lab 1.6.1);
   fork `main` is untouched. Pushed via the connector snapshot push (changed files only),
   so GitHub commit SHAs differ from the local build commits `16dc91a`/`1f6060d`.
-- IBKR adapter implemented and unit-tested with a mocked client (see Tests). **Not yet verified
-  against a live TWS/Gateway session** — no IBKR session exists in the build environment.
-  First live check is `tools/ibkr_smoke.py` (below) on Martin's machine.
-- Test suite: 494 passed, 1 skipped (full suite, 2026-12-20), including 15 new IBKR tests.
+- IBKR adapter implemented, unit-tested with a mocked client, and probed live against Martin's
+  IB Gateway (paper, 4002) on Sunday 2026-12-20; see the review entry in the changelog for what
+  the probe changed. Smoke test passed for SPY (600 of 1,208
+  contracts, 510 with IV, OCC OI Dec 18, 123 s cold start) and SPX (600 of 2,230, 592 with IV,
+  166 s) on a slow mobile connection with `IBKR_REQUEST_TIMEOUT_S=180`; at the default 60 s the
+  cold-start listing timed out on that link. Not yet run during market hours.
+- Test suite: 505 passed, 1 skipped (full suite, 2026-12-20), including 26 IBKR tests.
   Web typecheck (`npx tsc --noEmit`) clean. Demo mode serves (`/api/health` ok, map 200).
 
 ### Changelog
+
+- 2026-12-20 (review + live probe): first contact with Martin's IB Gateway (paper, port 4002,
+  server version 228, a Sunday) disproved several assumptions; fixed:
+  - `snapshot=True` with generic ticks is refused (error 321) -> short streaming subscriptions,
+    read as soon as every line has quoted (max `IBKR_SNAPSHOT_WAIT_S`, now 4 s), then cancelled.
+  - Unqualified option contracts cannot be streamed by ib_async (no conId) and sec-def strike
+    lists are a union over expiries -> one contract-details request per (class, expiry), sent in
+    parallel, cached 30 min; only listed contracts with conIds are quoted.
+  - liquidHours is `20261221:0930-20261221:1600` (new format) -> parser reads both formats.
+  - Calendar used plain weekdays outside IBKR's ~1-week window (Thanksgiving, Christmas, New Year
+    counted as sessions) -> NYSE holiday/early-close rules underneath IBKR's hours; no IBKR hours
+    -> SourceError, so the service uses its labeled weekday fallback instead of saving a guess.
+  - IBKR sends no open interest for option contracts -> OCC only, no vendor OI fallback.
+  - Closed-market spot used the ticker's last/close (last includes extended hours) -> dated RTH
+    daily bar close; closed-market option quotes are frozen closing quotes stamped with the close.
+  - Default market data type 2 (frozen) so a closed market still has quotes.
+  - Recorder `strict` was ignored -> passed through; strict drops inferred quote times and model IV.
+  - OCC download ran on the IBKR event loop -> moved to a worker thread.
+  - Timed-out requests kept running; disconnect ran off the loop thread -> cancelled / moved.
+  - Status stuck on "Failing" after any bars/calendar error -> every success clears its scope.
+  - Search crashed (`ContractDescription.description`) -> name from the contract; USD only.
+  - Bars, calendar and search no longer queue behind a chain refresh (only line users lock).
+  - Timeouts name the step ("timed out while listing SPY SPY 2026-12-24 options") instead of
+    "is Gateway running?"; the chain fetch allows two request timeouts on a cold start.
 
 - 2026-12-20: fork via GitHub App blocked (403); Martin forked manually and selected the
   fork in the App; branch pushed to `aqmhoang/Edge-GEX-Lab`. Cloned upstream; built IBKR provider;
@@ -88,21 +115,22 @@ different feed.
   - `_RealClient`: the only place ib_async objects are touched (underlying qualification,
     `reqSecDefOptParamsAsync`, snapshot batches, historical bars, contract details, symbol
     search). Tests inject a fake with the same async surface.
-  - Snapshot batches: `reqMktData(contract, "100,101,106", snapshot=True)` in rotating batches
-    of `IBKR_MAX_LINES`, wait `IBKR_SNAPSHOT_WAIT_S`, read, `cancelMktData` every line.
-    Generic ticks: 100 option volume, 101 option open interest, 106 implied volatility.
-  - `_candidate_specs()`: expiries/strikes from sec-def params, 0–7 day window, ±20% strike
-    band, standard roots only (SPX/SPXW, NDX/NDXP for indexes; root == ticker for equities),
-    multiplier 100 only. Option contracts are **not** individually qualified (600 contract-detail
-    requests would blow pacing); symbol/expiry/strike/right/exchange/tradingClass/multiplier is
-    sent directly — verify live (see Known issues).
+  - Quote batches: `reqMktData(contract, "100,101,106", snapshot=False)` (snapshots refuse
+    generic ticks) in batches of `IBKR_MAX_LINES`; read once every line has bid and ask (max
+    `IBKR_SNAPSHOT_WAIT_S`), then `cancelMktData` every line. Ticks used: option volume and
+    model IV; tick 101 brings no option-level open interest.
+  - `_option_classes()` + `_candidate_specs()`: expiries from sec-def params (0–7 day window,
+    standard roots only: SPX/SPXW, NDX/NDXP; root == ticker for equities; multiplier 100), then
+    the listed contracts of each (class, expiry) from one contract-details request each, sent in
+    parallel and cached `LISTING_TTL_S` (30 min). Strikes within ±20% of spot; every spec has its
+    conId.
   - `select_contracts()`: deterministic line-budget selection, round-robin by expiry, nearest
     strikes first; dropped count becomes a warning and `Chain.complete=False`.
   - `_solve_iv()`: mid solve with quote/spot alignment checks (60 s in session; closing-quote
     window when closed); IBKR model IV fallback labeled `ibkr_model`; crossed/zero quotes
     sanitised by `clean_quote()`.
   - `apply_occ_oi()`: OCC prior-session OI over IBKR quotes (same file/methodology as Alpaca
-    path); IBKR open interest is the labeled fallback. OI date inferred as prior session.
+    path), run in a worker thread. No vendor fallback: IBKR has no option-level OI.
   - `minute_bars()`, `daily_bars()`, `calendar()`, `latest_trade()`, `trade_at()`,
     `quarterly_quotes()`, `search_symbols()`: heat-view candles, ADV/ATR daily bars (vw = IBKR
     bar average; `split` adjustment maps to `ADJUSTED_LAST`), exchange calendar from SPY
@@ -140,12 +168,12 @@ a lock because market-data lines are a single shared budget.
 | `IBKR_HOST` | `127.0.0.1` | TWS/Gateway host |
 | `IBKR_PORT` | `7497` | TWS paper 7497, TWS live 7496, Gateway paper 4002, Gateway live 4001 |
 | `IBKR_CLIENT_ID` | `17` | Must be unique among API clients on that TWS/Gateway |
-| `IBKR_MARKET_DATA_TYPE` | `1` | 1 live, 2 frozen, 3 delayed, 4 delayed-frozen |
+| `IBKR_MARKET_DATA_TYPE` | `2` | 2 frozen (live when open, closing quotes when closed), 1 live, 3/4 delayed |
 | `IBKR_MAX_LINES` | `90` | Concurrent snapshot subscriptions per batch |
 | `IBKR_MAX_CONTRACTS` | `600` | Contracts quoted per chain refresh |
 | `IBKR_STRIKE_BAND` | `0.20` | Strike band around spot (fraction) |
 | `IBKR_WINDOW_DAYS` | `7` | Expiry window in calendar days |
-| `IBKR_SNAPSHOT_WAIT_S` | `2.0` | Seconds a snapshot batch fills before reading |
+| `IBKR_SNAPSHOT_WAIT_S` | `4.0` | Most seconds a quote batch waits for every line's first quote |
 | `IBKR_CONNECT_TIMEOUT_S` / `IBKR_REQUEST_TIMEOUT_S` | `10` / `60` | Timeouts |
 | `IBKR_READONLY` | `1` | Must stay on; `0` is refused |
 
@@ -199,7 +227,9 @@ cd web && npx tsc --noEmit
 `tests/test_ibkr_source.py` covers: settings validation + readonly refusal, no-order-paths grep,
 provider selection, OCC symbol/quote sanitisation, round-robin selection, batch line budget,
 liquid-hours calendar parsing, chain mapping (quotes/IV/volume/OCC join), model-IV fallback,
-crossed quotes, truncation warning, SPXW root/settlement, OCC fallback to IBKR OI, daily-bar
+crossed quotes, truncation warning, SPXW root/settlement, no OI without OCC, listed-only quoting
+and listing cache, closed-market spot/frozen quotes, strict mode, NYSE holiday rules, new
+liquidHours format, streaming batch read+cancel, stage-named timeouts, daily-bar
 shape, service routing + Data sources routes, status never connects. OCC network is stubbed.
 
 ## Verified vs unverified
@@ -208,19 +238,27 @@ Verified without a live session: all unit tests above; full upstream suite still
 mode; web typecheck; ib_async 3.1.0 API signatures inspected locally (`connectAsync` readonly +
 `StartupFetch`, `reqSecDefOptParamsAsync`, `reqMktData` generic ticks, `Ticker` fields).
 
-**Unverified until Martin's Gateway smoke test:**
-- Unqualified option contracts (no conId) accepted for snapshot market data on SPY/QQQ/SPX/NDX.
-- Snapshot fill time: 2 s per batch enough for bid/ask/volume/OI/model IV on his subscriptions.
-- Index underlying contracts/exchanges (SPX on CBOE, NDX on NASDAQ) and sec-def trading classes.
-- `liquidHours` format/timezone from his Gateway version; calendar merge correctness on holidays.
-- Market-data line count on his account; whether 90 concurrent snapshots stay within budget.
-- Historical bars pacing/entitlement (minute candles, ADV/ATR) and `ADJUSTED_LAST` availability.
-- Quote timestamps (`Ticker.time`) semantics for snapshot ticks; IV alignment in live session.
+**Verified live (Gateway paper, 2026-12-20, market closed):** read-only connect with
+StartupFetch(0); SPY/SPX/NDX underlyings qualify (SPX on CBOE, NDX on NASDAQ); sec-def classes
+SPY, SPX/SPXW (SMART and CBOE), NDXP; qualified option streaming gives bid/ask, volume and model
+IV within ~2–4 s (first request after connect waits for the usopt farm); no option-level open
+interest; 1-min and daily bars are timezone-aware UTC; liquidHours new format, `US/Eastern`;
+symbol search shape. SPX index quotes and SPXW option quotes arrived.
+
+**Still unverified:**
+- Refresh time on a stable connection and during market hours (cold start was 2–3 min on mobile).
+- QQQ and single stocks (only SPY and SPX were run end to end).
+- Behaviour while the market is open (market data type 1 under the frozen setting, IV alignment).
+- NDX: no index quote on this paper account (subscription or paper data sharing).
+- `ADJUSTED_LAST` entitlement (one error 354 seen during the probe, origin not isolated).
+- Market-data line count on his account; whether 90 concurrent lines stay within budget.
 
 ## Known issues / limitations
 
-- Chain truncation at 600 contracts: SPY/QQQ 0–7 DTE ±20% can exceed that; nearest strikes per
-  expiry are kept and the map warns. Coverage/gate percentages will reflect the truncation.
+- Chain truncation at 600 contracts: SPY lists ~346 contracts per expiry in the ±20% band and
+  ~5 expiries in 0–7 days (≈1,700), so the default keeps roughly ±2–4% of strikes per expiry.
+  Far walls can be missing; the map warns and coverage reflects it. Raising the cap costs
+  refresh time (~1–4 s per 90-line batch) and needs Martin's decision.
 - Serialized fetches: several open tickers queue; each refresh can take ~15 s at default budget.
 - Snapshot quote timestamps may be receipt-time approximations (labeled in warnings when absent).
 - Futures view under IBKR reuses the quarterly-quotes shape; basis math is upstream's, untested live.
@@ -246,7 +284,11 @@ mode; web typecheck; ib_async 3.1.0 API signatures inspected locally (`connectAs
   avoids holding subscriptions for chains the user is not viewing.
 - **600-contract budget, round-robin by expiry:** keeps every expiry represented and refresh
   time bounded; truncation is explicit, never silent.
-- **OCC OI kept:** methodology continuity with upstream; IBKR OI only as labeled fallback.
+- **OCC OI only:** methodology continuity with upstream; IBKR sends no option-level OI.
+- **Listing per expiry over sec-def strikes:** sec-def strikes are a union over expiries and
+  unqualified contracts cannot stream; contract details give exactly the listed contracts + conIds.
+- **NYSE rules under IBKR hours:** IBKR publishes ~1 week of hours; the past (OI date, last close)
+  and the rest of the expiry window need real holidays, never plain weekdays.
 - **No silent vendor fallback under `DATA_PROVIDER=ibkr`:** a wrong-feed map is worse than an error.
 - **Read-only enforced, not optional:** Martin's guardrail; also protects against future edits.
 

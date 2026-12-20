@@ -142,7 +142,7 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
         if config.data_provider() == "ibkr":
             # Fork addition: IBKR explicitly chosen as quote source for every ticker. No silent
             # fallback to another vendor: a Gateway/subscription failure surfaces as an error.
-            ch = ibkr.fetch_chain(ticker, now, cal)
+            ch = ibkr.fetch_chain(ticker, now, cal, strict=strict)
             ch.contracts = G.finalize(ch.contracts, ch.spot.price, ch.valuation, cal)
             return ch
         # Optional Schwab source: the live map only. The recorder and the studies keep their own sources.

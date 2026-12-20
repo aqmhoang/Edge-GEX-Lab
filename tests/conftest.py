@@ -75,7 +75,8 @@ def _no_ibkr(monkeypatch, tmp_path):
     unless a test sets DATA_PROVIDER itself, and IBKR settings read an empty .env path."""
     for k in ("DATA_PROVIDER", "GEXLAB_DATA_PROVIDER", "IBKR_HOST", "IBKR_PORT", "IBKR_CLIENT_ID",
               "IBKR_MARKET_DATA_TYPE", "IBKR_MAX_LINES", "IBKR_MAX_CONTRACTS", "IBKR_STRIKE_BAND",
-              "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S", "IBKR_READONLY"):
+              "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S", "IBKR_CONNECT_TIMEOUT_S",
+              "IBKR_REQUEST_TIMEOUT_S", "IBKR_READONLY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(gconfig, "_DOTENV_PATH", tmp_path / "no_project.env")
     monkeypatch.setattr(gconfig, "_dotenv_cache", {"mtime": None, "values": {}})
@@ -83,3 +84,4 @@ def _no_ibkr(monkeypatch, tmp_path):
     monkeypatch.setattr(ibkr, "PROJECT_ENV", tmp_path / "no_project.env")
     monkeypatch.setattr(ibkr, "_STATE", {"last_error": None, "last_ok": None})
     monkeypatch.setattr(ibkr, "_FAILS", {})
+    monkeypatch.setattr(ibkr, "_LISTINGS", {})
