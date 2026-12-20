@@ -690,6 +690,8 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
         <div className="grid-main">
           {chartPanel}
           <div className="side">
+            {/* guidance first: it is what gets read most, and it used to sit below every other panel */}
+            <GuidancePanel ticker={ticker} expiries={selKey} signed={signedMode} asOf={m?.as_of ?? null} range={rangePct} fut={conv} exact={exact} />
             {futOn && <FuturesPanel ticker={ticker} f={futData} error={futQ.error} loading={futQ.loading} ov={ov} onOverride={setOverride} />}
             <LevelsPanel m={sm} levels={levels} frozen={showFrozen} layout="grid" onExplain={() => setDrawer(true)} fut={conv} />
             {m && m.vol_drift !== undefined && <VolDriftCard m={m} onExplain={() => setDrawer(true)} />}
@@ -713,7 +715,6 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
                 Open
               </span>
             </button>
-            <GuidancePanel ticker={ticker} expiries={selKey} signed={signedMode} asOf={m?.as_of ?? null} range={rangePct} fut={conv} exact={exact} />
           </div>
         </div>
       )}
