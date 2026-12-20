@@ -69,6 +69,7 @@ INDEX_EXCHANGE = {"SPX": "CBOE", "NDX": "NASDAQ"}
 # Roots the map understands for the indexes (AM monthlies, PM weeklies), matching config.CBOE_ROOTS.
 INDEX_ROOTS = {t: tuple(roots) for t, roots in config.CBOE_ROOTS.items()}
 
+CHAIN_QUOTE_BUDGET_S = 600.0     # outer bound on quoting one chain (all batches, both passes)
 BATCH_HARD_CAP_S = 30.0          # most one quote batch waits, however slow the link
 LISTING_TTL_S = 1800              # listed option contracts per (class, expiry) are re-read every 30 min
 
@@ -90,7 +91,8 @@ class IbkrSettings:
     client_id: int = 17           # must be unique among API clients on the same TWS/Gateway
     market_data_type: int = 2     # 1 live, 2 frozen (live when open, closing quotes when closed), 3/4 delayed
     max_lines: int = 90           # concurrent market-data lines per batch (account line budget)
-    max_contracts: int = 600      # contracts quoted per chain refresh; nearest strikes/expiries first
+    max_contracts: int = 600      # cap on contracts quoted per refresh; the core band below is always quoted
+    core_band: float = 0.07       # every listed strike within this fraction of spot is quoted, whatever the cap
     strike_band: float = config.FETCH_STRIKE_BAND
     window_days: int = config.WINDOW_DAYS
     snapshot_wait_s: float = 4.0  # a batch ends once no new line has quoted for this long (or all have)
@@ -101,14 +103,14 @@ class IbkrSettings:
     def __repr__(self) -> str:    # no secrets exist, but keep the shape of the other sources
         return (f"IbkrSettings(host={self.host!r}, port={self.port}, client_id={self.client_id}, "
                 f"market_data_type={self.market_data_type}, max_lines={self.max_lines}, "
-                f"max_contracts={self.max_contracts}, readonly=True)")
+                f"max_contracts={self.max_contracts}, core_band={self.core_band}, readonly=True)")
 
 
 def _raw_env() -> dict:
     """Environment first, then this project's .env (read into a dict, never into os.environ)."""
     own = dotenv_values(PROJECT_ENV) if PROJECT_ENV.is_file() else {}
     keys = ("IBKR_HOST", "IBKR_PORT", "IBKR_CLIENT_ID", "IBKR_MARKET_DATA_TYPE", "IBKR_MAX_LINES",
-            "IBKR_MAX_CONTRACTS", "IBKR_STRIKE_BAND", "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S",
+            "IBKR_MAX_CONTRACTS", "IBKR_CORE_BAND", "IBKR_STRIKE_BAND", "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S",
             "IBKR_CONNECT_TIMEOUT_S", "IBKR_REQUEST_TIMEOUT_S", "IBKR_READONLY")
     return {k: str(os.getenv(k) or own.get(k) or "").strip() for k in keys}
 
@@ -154,6 +156,7 @@ def load_settings(env: dict | None = None) -> IbkrSettings:
         market_data_type=_int("IBKR_MARKET_DATA_TYPE", 2, 1, 4),
         max_lines=_int("IBKR_MAX_LINES", 90, 1, 1000),
         max_contracts=_int("IBKR_MAX_CONTRACTS", 600, 10, 10000),
+        core_band=_float("IBKR_CORE_BAND", 0.07, 0.0, 1.0),
         strike_band=_float("IBKR_STRIKE_BAND", config.FETCH_STRIKE_BAND, 0.01, 1.0),
         window_days=_int("IBKR_WINDOW_DAYS", config.WINDOW_DAYS, 0, 60),
         snapshot_wait_s=_float("IBKR_SNAPSHOT_WAIT_S", 4.0, 0.1, 30.0),
@@ -280,22 +283,27 @@ def clean_quote(bid, ask) -> tuple[float | None, float | None]:
     return b, a
 
 
-def select_contracts(specs: list[OptionSpec], spot: float, max_contracts: int) -> tuple[list[OptionSpec], int]:
-    """Deterministic line-budget selection: round-robin by expiry, nearest strikes first within each.
+def select_contracts(specs: list[OptionSpec], spot: float, max_contracts: int,
+                     core_band: float = 0.0) -> tuple[list[OptionSpec], int]:
+    """Deterministic line-budget selection.
 
-    Round-robin (rather than nearest-expiry-first) keeps every expiry represented when the budget
-    truncates, so the map's expiry picker never loses a whole expiry to the nearest one. Returns
+    Every contract within core_band of spot is always quoted, even past max_contracts (the walls
+    and flip live there). The rest of the budget goes round-robin by expiry, nearest strikes
+    first, so the map's expiry picker never loses a whole expiry to the nearest one. Returns
     (selected, dropped)."""
     if len(specs) <= max_contracts:
         return sorted(specs, key=_spec_key), 0
+    lo, hi = spot * (1 - core_band), spot * (1 + core_band)
+    core = [s for s in specs if core_band > 0 and lo <= s.strike <= hi]
     by_expiry: dict[date, list[OptionSpec]] = {}
     for s in specs:
-        by_expiry.setdefault(s.expiry, []).append(s)
+        if not (core_band > 0 and lo <= s.strike <= hi):
+            by_expiry.setdefault(s.expiry, []).append(s)
     queues = []
     for expiry in sorted(by_expiry):
         queues.append(sorted(by_expiry[expiry],
                              key=lambda s: (abs(s.strike - spot), s.strike, s.right, s.root)))
-    picked: list[OptionSpec] = []
+    picked: list[OptionSpec] = list(core)
     while len(picked) < max_contracts and any(queues):
         for q in queues:
             if q and len(picked) < max_contracts:
@@ -852,10 +860,11 @@ async def _fetch_with_client(ticker: str, as_of: datetime, cal: TradingCalendar 
     if not specs:
         raise SourceError(f"IBKR lists no {ticker} options in the 0 to {settings.window_days} day window "
                           f"within {settings.strike_band:.0%} of spot")
-    selected, dropped = select_contracts(specs, spot.price, settings.max_contracts)
+    selected, dropped = select_contracts(specs, spot.price, settings.max_contracts, settings.core_band)
     if dropped:
-        warnings.append(f"IBKR line budget: quoted {len(selected)} of {len(specs)} contracts "
-                        f"(nearest strikes per expiry); raise IBKR_MAX_CONTRACTS for the full chain.")
+        warnings.append(f"IBKR line budget: quoted {len(selected)} of {len(specs)} contracts (every strike "
+                        f"within {settings.core_band:.0%} of spot, then nearest per expiry); strikes further "
+                        f"out are missing. Raise IBKR_MAX_CONTRACTS or IBKR_CORE_BAND for more.")
     quotes = await _stage(f"quoting {len(selected)} {ticker} options", client.snapshots(selected))
     if len(quotes) != len(selected):
         raise SourceError("IBKR snapshot batch returned a different contract count than requested")
@@ -1065,8 +1074,12 @@ def fetch_chain(ticker: str, as_of: datetime, cal: TradingCalendar | None,
         c = await _client(settings, client)
         return await _fetch_with_client(ticker, as_of, cal, settings, c, strict=strict)
 
-    with _LINES_LOCK:       # a cold start lists every expiry first: allow two request timeouts
-        return _run(_go(), settings, ticker, timeout=2 * settings.request_timeout_s + settings.connect_timeout_s + 30)
+    # A cold start lists every expiry first (one request timeout), then quotes in batches that are
+    # each bounded by BATCH_HARD_CAP_S; the core band can be 1,000+ contracts, so the overall bound
+    # allows for that rather than a fixed number of batches.
+    with _LINES_LOCK:
+        return _run(_go(), settings, ticker, timeout=2 * settings.request_timeout_s + settings.connect_timeout_s
+                    + CHAIN_QUOTE_BUDGET_S)
 
 
 def minute_bars(ticker: str, day: date, settings: IbkrSettings | None = None, client=None) -> list[dict]:

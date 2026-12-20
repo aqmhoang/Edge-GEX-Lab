@@ -250,9 +250,21 @@ def test_fetch_chain_model_iv_fallback_and_bad_quotes():
 
 def test_fetch_chain_truncation_is_loud():
     fake = FakeClient()
-    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(max_contracts=10), client=fake)
+    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(max_contracts=10, core_band=0.0), client=fake)
     assert len(ch.contracts) == 10 and not ch.complete
     assert any("line budget" in w for w in ch.warnings)
+
+
+def test_core_band_is_always_quoted_past_the_cap():
+    # spot 600, +-7% = 558..642: strikes 570, 590, 600, 610, 630 on 3 expiries, both rights = 30
+    fake = FakeClient()
+    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(max_contracts=10, core_band=0.07), client=fake)
+    assert len(ch.contracts) == 30 and not ch.complete
+    assert {c.strike for c in ch.contracts} == {570, 590, 600, 610, 630}
+    # with room left in the cap, outer strikes fill it nearest-first
+    ch = ibkr.fetch_chain("SPY", AS_OF, CAL, settings=settings(max_contracts=36, core_band=0.07), client=fake)
+    assert len(ch.contracts) == 36 and {c.strike for c in ch.contracts} >= {570, 630, 540}
+    assert ibkr.load_settings({}).core_band == 0.07
 
 
 def test_fetch_chain_index_roots_and_settlement():

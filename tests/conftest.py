@@ -74,7 +74,7 @@ def _no_ibkr(monkeypatch, tmp_path):
     """Tests never see a developer's IBKR provider choice or .env: provider defaults to Alpaca
     unless a test sets DATA_PROVIDER itself, and IBKR settings read an empty .env path."""
     for k in ("DATA_PROVIDER", "GEXLAB_DATA_PROVIDER", "IBKR_HOST", "IBKR_PORT", "IBKR_CLIENT_ID",
-              "IBKR_MARKET_DATA_TYPE", "IBKR_MAX_LINES", "IBKR_MAX_CONTRACTS", "IBKR_STRIKE_BAND",
+              "IBKR_MARKET_DATA_TYPE", "IBKR_MAX_LINES", "IBKR_MAX_CONTRACTS", "IBKR_CORE_BAND", "IBKR_STRIKE_BAND",
               "IBKR_WINDOW_DAYS", "IBKR_SNAPSHOT_WAIT_S", "IBKR_CONNECT_TIMEOUT_S",
               "IBKR_REQUEST_TIMEOUT_S", "IBKR_READONLY"):
         monkeypatch.delenv(k, raising=False)

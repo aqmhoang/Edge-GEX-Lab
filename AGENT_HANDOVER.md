@@ -48,8 +48,11 @@ any code change.
   the probe changed. Smoke test passed for SPY (600 of 1,208
   contracts, 510 with IV, OCC OI Dec 18, 123 s cold start) and SPX (600 of 2,230, 592 with IV,
   166 s) on a slow mobile connection with `IBKR_REQUEST_TIMEOUT_S=180`; at the default 60 s the
-  cold-start listing timed out on that link. Not yet run during market hours.
-- Test suite: 505 passed, 1 skipped (full suite, 2026-12-20), including 26 IBKR tests.
+  cold-start listing timed out on that link. With the ±7% core band (`IBKR_CORE_BAND`, Martin
+  2026-12-20): QQQ 612 of 1,152 contracts, 584 with IV, 192 s; AAPL 270 (whole ±20% band),
+  254 with IV, 132 s; both OCC OI Dec 18. AAPL: 56 contracts without bid/ask and 123 on model
+  IV (thin far strikes on a Sunday). Not yet run during market hours.
+- Test suite: 506 passed, 1 skipped (full suite, 2026-12-20), including 27 IBKR tests.
   Web typecheck (`npx tsc --noEmit`) clean. Demo mode serves (`/api/health` ok, map 200).
 
 ### Changelog
@@ -171,6 +174,7 @@ a lock because market-data lines are a single shared budget.
 | `IBKR_MARKET_DATA_TYPE` | `2` | 2 frozen (live when open, closing quotes when closed), 1 live, 3/4 delayed |
 | `IBKR_MAX_LINES` | `90` | Concurrent snapshot subscriptions per batch |
 | `IBKR_MAX_CONTRACTS` | `600` | Contracts quoted per chain refresh |
+| `IBKR_CORE_BAND` | `0.07` | Every strike within ±7% of spot is quoted, past the cap (Martin, 2026-12-20) |
 | `IBKR_STRIKE_BAND` | `0.20` | Strike band around spot (fraction) |
 | `IBKR_WINDOW_DAYS` | `7` | Expiry window in calendar days |
 | `IBKR_SNAPSHOT_WAIT_S` | `4.0` | Most seconds a quote batch waits for every line's first quote |
@@ -247,7 +251,7 @@ symbol search shape. SPX index quotes and SPXW option quotes arrived.
 
 **Still unverified:**
 - Refresh time on a stable connection and during market hours (cold start was 2–3 min on mobile).
-- QQQ and single stocks (only SPY and SPX were run end to end).
+- SPY and SPX with the ±7% core band (their runs were cut off when the Gateway went away).
 - Behaviour while the market is open (market data type 1 under the frozen setting, IV alignment).
 - NDX: no index quote on this paper account (subscription or paper data sharing).
 - `ADJUSTED_LAST` entitlement (one error 354 seen during the probe, origin not isolated).
